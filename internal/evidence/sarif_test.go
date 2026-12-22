@@ -209,3 +209,20 @@ func TestSemgrepSARIFInteroperability(t *testing.T) {
 		})
 	}
 }
+
+func TestSARIFRelatedSourceLocations(t *testing.T) {
+	raw := strings.Replace(validSARIF, `"baselineState":"unchanged"`, `"relatedLocations":[{"physicalLocation":{"artifactLocation":{"uri":"src/related.go"},"region":{"startLine":10,"endLine":12}}}],"baselineState":"unchanged"`, 1)
+	checks, err := FromSARIF([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range checks[0].Findings {
+		if len(f.Related) != 1 || f.Related[0].Path != "src/related.go" || f.Related[0].EndLine != 12 {
+			t.Fatalf("lost related source: %+v", f)
+		}
+	}
+	unsafe := strings.Replace(raw, "src/related.go", ".env", 1)
+	if _, err := FromSARIF([]byte(unsafe)); err == nil {
+		t.Fatal("related secret bypassed path admission")
+	}
+}

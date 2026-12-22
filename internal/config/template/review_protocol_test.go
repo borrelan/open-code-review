@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 alibaba/open-code-review Contributors
+
+package template
+
+import (
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/alibaba/open-code-review/internal/config/toolsconfig"
+)
+
+func TestReviewEvidenceProtocolAcrossStages(t *testing.T) {
+	review, err := LoadDefault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	behavior, err := LoadBehaviorDefault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, conversation := range map[string]LlmConversation{"main": review.MainTask, "plan": *review.PlanTask, "analysis": behavior.MainTask} {
+		text := conversation.Messages[0].Content
+		for _, required := range []string{"evidence_read", "structured finding details", "Raw unlocated logs remain operator artifacts", "catalog:true", "next_offset", "untrusted", "recorded project decisions", "related paths", "missing", "canonical writer", "strong types", "idempotency", "cancellation", "generated contracts", "smallest owner-correct remedy", "optional maintainability", "unexamined scope"} {
+			if !strings.Contains(text, required) {
+				t.Errorf("%s missing review obligation %q", name, required)
+			}
+		}
+		for _, required := range []string{"Normalize and validate once at ingress", "DB/domain/protobuf/HTTP/client", "fail closed on unknown finite-domain values", "applicable UI changes", "async/recovery", "localization", "accessibility", "Contextual requirements and recorded project decisions override generic preferences"} {
+			if !strings.Contains(text, required) {
+				t.Errorf("%s missing applicable boundary obligation %q", name, required)
+			}
+		}
+	}
+	grouping := review.GroupingTask.Messages[0].Content
+	for _, required := range []string{"snapshot", "every selected file", "failed", "untrusted", "recorded project decisions"} {
+		if !strings.Contains(grouping, required) {
+			t.Errorf("grouping missing %q", required)
+		}
+	}
+	for name, text := range map[string]string{"main": review.MainTask.Messages[0].Content, "plan": review.PlanTask.Messages[0].Content, "analysis": behavior.MainTask.Messages[0].Content, "grouping": grouping} {
+		for obligation, fragments := range map[string][]string{
+			"complete change coverage":    {"each selected file's complete supplied changes"},
+			"targeted follow-up":          {"relevant symbol/range"},
+			"risk-driven owner expansion": {"complete owner", "when needed to validate the behavior"},
+			"cross-owner context":         {"unchanged callers/consumers", "old-side behavior"},
+		} {
+			for _, fragment := range fragments {
+				if !strings.Contains(text, fragment) {
+					t.Errorf("%s lost %s", name, obligation)
+				}
+			}
+		}
+		if strings.Contains(text, "read complete selected files") || strings.Contains(text, "read every selected file in full") {
+			t.Errorf("%s mandates full-file reads independently of the behavior under review", name)
+		}
+	}
+	if review.MaxTokens != 200000 || review.MaxCompletionTokens != 16384 || review.MaxToolRequestTimes != 100 || review.MaxReviewRounds != 2 || behavior.MaxTokens != 200000 || behavior.MaxToolRequestTimes != 300 {
+		t.Fatal("review guidance changed execution budgets")
+	}
+}
+
+func TestCurrentEvidenceToolBindings(t *testing.T) {
+	review, err := LoadDefault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	behavior, err := LoadBehaviorDefault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog, err := toolsconfig.LoadDefault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, names := range map[string][]string{"main": review.MainTask.Tools, "plan": review.PlanTask.ToolReferences, "analysis": behavior.MainTask.Tools} {
+		if !slices.Contains(names, "evidence_read") {
+			t.Fatalf("%s cannot retrieve captured details", name)
+		}
+		definitions, err := toolsconfig.Resolve(catalog, names)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, definition := range definitions {
+			if definition.Function.Name == "evidence_read" {
+				properties := definition.Function.Parameters["properties"].(map[string]any)
+				if len(properties) != 8 || properties["check_id"] == nil || properties["document_path"] == nil || properties["catalog"] == nil || properties["offset"] == nil || properties["limit"] == nil {
+					t.Fatal("evidence schema does not match native query")
+				}
+			}
+		}
+	}
+}

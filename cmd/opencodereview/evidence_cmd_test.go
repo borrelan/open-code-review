@@ -84,7 +84,7 @@ func TestEvidenceCommandImportsReportsAtMergeBase(t *testing.T) {
 		t.Fatal(err)
 	}
 	bundle := loadEvidenceCommandBundle(t, output)
-	if bundle.SchemaVersion != 1 || bundle.BaseSHA != base || bundle.HeadSHA != head || len(bundle.Checks) != 3 {
+	if bundle.SchemaVersion != 2 || bundle.BaseSHA != base || bundle.HeadSHA != head || len(bundle.Checks) != 3 {
 		t.Fatalf("incorrect revision binding or checks: %+v", bundle)
 	}
 	checks := make(map[string]evidence.Check)

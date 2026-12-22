@@ -77,7 +77,7 @@ func TestFileFindPreservesWhitespacePaths(test *testing.T) {
 				test.Fatalf("tree fixture: %s: %v", tree, err)
 			}
 			input.Resolution.ResolvedHead = git(test, input.RepoDir, "commit-tree", strings.TrimSpace(string(tree)), "-p", input.Resolution.ResolvedHead, "-m", "Add whitespace path")
-			code, err := prepareCodeTools(test.Context(), input)
+			code, err := prepareCodeTools(test.Context(), input, nil)
 			if err != nil {
 				test.Fatal(err)
 			}
@@ -120,7 +120,7 @@ func TestInvalidUTF8PathIsMetadataOnly(test *testing.T) {
 	if err != nil {
 		test.Fatal(err)
 	}
-	code, err := prepareCodeTools(test.Context(), prepared)
+	code, err := prepareCodeTools(test.Context(), prepared, nil)
 	if err != nil {
 		test.Fatal(err)
 	}

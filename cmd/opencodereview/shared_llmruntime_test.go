@@ -429,8 +429,8 @@ func TestLoadToolDefsFromTaskTemplates(test *testing.T) {
 		selection []string
 		want      []string
 	}{
-		{"review main", reviewTemplate.MainTask.Tools, []string{"task_done", "code_comment", "code_search", "ast_search", "file_read", "file_read_diff", "file_find"}},
-		{"review plan references", reviewTemplate.PlanTask.ToolReferences, []string{"code_search", "ast_search", "file_read", "file_read_diff", "file_find"}},
+		{"review main", reviewTemplate.MainTask.Tools, []string{"task_done", "code_comment", "code_search", "ast_search", "evidence_read", "file_read", "file_read_diff", "file_find"}},
+		{"review plan references", reviewTemplate.PlanTask.ToolReferences, []string{"code_search", "ast_search", "evidence_read", "file_read", "file_read_diff", "file_find"}},
 		{"review plan calls", reviewTemplate.PlanTask.Tools, nil},
 		{"scan main", scanTemplate.MainTask.Tools, []string{"task_done", "code_comment", "code_search", "file_read", "file_find"}},
 		{"scan plan calls", scanTemplate.PlanTask.Tools, nil},

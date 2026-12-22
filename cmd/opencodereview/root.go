@@ -30,6 +30,13 @@ configurable LLM service, and generates review comments.`,
 			return err
 		}
 		colorEnabled = resolveColor()
+		collect, _ := cmd.Flags().GetBool("collect")
+		if cmd.Name() == "collect" || collect {
+			repo, _ := cmd.Flags().GetString("repo")
+			if err := validateCollectionHost(repo); err != nil {
+				return err
+			}
+		}
 		if !commandNeedsGit(cmd) {
 			return nil
 		}
@@ -56,6 +63,7 @@ func init() {
 	rootCmd.AddCommand(versionCmd)
 	rootCmd.AddCommand(reviewCmd)
 	rootCmd.AddCommand(newEvidenceCommand())
+	rootCmd.AddCommand(newCollectCommand())
 	rootCmd.AddCommand(scanCmd)
 	rootCmd.AddCommand(delegateCmd)
 	rootCmd.AddCommand(sessionCmd)
@@ -73,7 +81,7 @@ func commandNeedsGit(cmd *cobra.Command) bool {
 		topLevel = topLevel.Parent()
 	}
 	switch topLevel.Name() {
-	case "review", "scan", "delegate", "evidence":
+	case "review", "scan", "delegate", "evidence", "collect":
 		return true
 	default:
 		return false

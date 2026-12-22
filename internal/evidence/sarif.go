@@ -59,18 +59,21 @@ type sarifResult struct {
 		Text     string `json:"text"`
 		Markdown string `json:"markdown"`
 	} `json:"message"`
-	Level         string            `json:"level"`
-	BaselineState string            `json:"baselineState"`
-	Suppressions  []json.RawMessage `json:"suppressions"`
-	Locations     []struct {
-		PhysicalLocation *struct {
-			ArtifactLocation sarifArtifact `json:"artifactLocation"`
-			Region           struct {
-				StartLine int  `json:"startLine"`
-				EndLine   *int `json:"endLine"`
-			} `json:"region"`
-		} `json:"physicalLocation"`
-	} `json:"locations"`
+	Level            string            `json:"level"`
+	BaselineState    string            `json:"baselineState"`
+	Suppressions     []json.RawMessage `json:"suppressions"`
+	Locations        []sarifLocation   `json:"locations"`
+	RelatedLocations []sarifLocation   `json:"relatedLocations"`
+}
+
+type sarifLocation struct {
+	PhysicalLocation *struct {
+		ArtifactLocation sarifArtifact `json:"artifactLocation"`
+		Region           struct {
+			StartLine int  `json:"startLine"`
+			EndLine   *int `json:"endLine"`
+		} `json:"region"`
+	} `json:"physicalLocation"`
 }
 
 func FromSARIF(raw []byte) ([]Check, error) {
@@ -136,7 +139,7 @@ func FromSARIF(raw []byte) ([]Check, error) {
 		return nil, err
 	}
 	// The same normalizer serves imported and directly constructed evidence.
-	return (&Bundle{Checks: checks}).canonical().Checks, nil
+	return (&Bundle{SchemaVersion: schemaVersion, Checks: checks}).canonical().Checks, nil
 }
 
 func (run sarifRun) findings(result sarifResult) ([]Finding, error) {
@@ -188,27 +191,49 @@ func (run sarifRun) findings(result sarifResult) ([]Finding, error) {
 		return nil, errors.New("result exceeds 10000 locations")
 	}
 	findings := make([]Finding, 0, len(result.Locations))
-	for _, location := range result.Locations {
-		physical := location.PhysicalLocation
-		if physical == nil {
-			return nil, errors.New("unsupported nonphysical source location")
-		}
-		p, err := run.sourcePath(physical.ArtifactLocation)
+	if len(result.RelatedLocations) > 128 {
+		return nil, errors.New("result exceeds 128 related locations")
+	}
+	var related []Location
+	for _, location := range result.RelatedLocations {
+		loc, err := run.location(location)
 		if err != nil {
 			return nil, err
 		}
-		start := physical.Region.StartLine
-		end := start
-		if physical.Region.EndLine != nil {
-			end = *physical.Region.EndLine
+		related = append(related, loc)
+	}
+	for _, location := range result.Locations {
+		loc, err := run.location(location)
+		if err != nil {
+			return nil, err
 		}
-		f := Finding{RuleID: rule, Path: p, StartLine: start, EndLine: end, Level: level, Message: message, BaselineState: result.BaselineState, Suppressed: len(result.Suppressions) > 0}
+		f := Finding{RuleID: rule, Path: loc.Path, StartLine: loc.StartLine, EndLine: loc.EndLine, Level: level, Message: message, BaselineState: result.BaselineState, Suppressed: len(result.Suppressions) > 0, Related: related}
 		if err := validateFinding(f); err != nil {
 			return nil, err
 		}
 		findings = append(findings, f)
 	}
 	return findings, nil
+}
+
+func (run sarifRun) location(location sarifLocation) (Location, error) {
+	physical := location.PhysicalLocation
+	if physical == nil {
+		return Location{}, errors.New("unsupported nonphysical source location")
+	}
+	p, err := run.sourcePath(physical.ArtifactLocation)
+	if err != nil {
+		return Location{}, err
+	}
+	start := physical.Region.StartLine
+	end := start
+	if physical.Region.EndLine != nil {
+		end = *physical.Region.EndLine
+	}
+	if start < 1 || end < start {
+		return Location{}, errors.New("invalid source line range")
+	}
+	return Location{Path: p, StartLine: start, EndLine: end}, nil
 }
 
 func (run sarifRun) sourcePath(artifact sarifArtifact) (string, error) {

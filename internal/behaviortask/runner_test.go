@@ -300,7 +300,7 @@ func TestRootAndMissingComparison(test *testing.T) {
 	input.Mode = "commit"
 	input.Resolution = diff.InputResolution{ResolvedHead: root, BaseIsEmpty: true}
 	input.Diffs = []model.Diff{{OldPath: "main.go", NewPath: "main.go", IsNew: true, Diff: "@@ -0,0 +1,1 @@\n+old value\n"}}
-	code, err := prepareCodeTools(context.Background(), input)
+	code, err := prepareCodeTools(context.Background(), input, nil)
 	if err != nil {
 		test.Fatal(err)
 	}
@@ -318,15 +318,15 @@ func TestRootAndMissingComparison(test *testing.T) {
 		test.Fatal(err)
 	}
 	input.Resolution.BaseIsEmpty = false
-	if _, err := prepareCodeTools(context.Background(), input); err == nil {
+	if _, err := prepareCodeTools(context.Background(), input, nil); err == nil {
 		test.Fatal("missing parent became empty tree")
 	}
 	input.Resolution = diff.InputResolution{ResolvedHead: strings.Repeat("f", 40), BaseIsEmpty: true}
-	if _, err := prepareCodeTools(context.Background(), input); err == nil {
+	if _, err := prepareCodeTools(context.Background(), input, nil); err == nil {
 		test.Fatal("missing revision accepted")
 	}
 	input.Resolution = diff.InputResolution{ResolvedHead: git(test, input.RepoDir, "rev-parse", "HEAD"), BaseIsEmpty: true}
-	if _, err := prepareCodeTools(context.Background(), input); err == nil {
+	if _, err := prepareCodeTools(context.Background(), input, nil); err == nil {
 		test.Fatal("nonroot accepted as empty tree")
 	}
 }

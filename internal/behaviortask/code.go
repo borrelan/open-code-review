@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
-	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -20,6 +19,7 @@ import (
 	"github.com/alibaba/open-code-review/internal/config/allowlist"
 	"github.com/alibaba/open-code-review/internal/config/rules"
 	"github.com/alibaba/open-code-review/internal/diff"
+	"github.com/alibaba/open-code-review/internal/evidence"
 	"github.com/alibaba/open-code-review/internal/gitcmd"
 	"github.com/alibaba/open-code-review/internal/model"
 	"github.com/alibaba/open-code-review/internal/tool"
@@ -39,7 +39,7 @@ type codeTools struct {
 	scope      []Change
 }
 
-func prepareCodeTools(ctx context.Context, input Input) (*codeTools, error) {
+func prepareCodeTools(ctx context.Context, input Input, localEvidence *evidence.Bundle) (*codeTools, error) {
 	resolution := input.Resolution
 	comparison := input.Comparison()
 	var gitRunner *gitcmd.Runner
@@ -141,6 +141,12 @@ func prepareCodeTools(ctx context.Context, input Input) (*codeTools, error) {
 		}
 		result.scope = append(result.scope, entry)
 	}
+	if localEvidence != nil {
+		if err := localEvidence.Validate(comparison.Old, comparison.Head); err != nil {
+			return nil, fmt.Errorf("bind local evidence: %w", err)
+		}
+		result.registry.Register(&tool.EvidenceReadProvider{Bundle: localEvidence, AllowPath: authorized})
+	}
 	result.registry.Register(&tool.FileReadProvider{Access: access})
 	result.registry.Register(&tool.CodeSearchProvider{Access: access})
 	if tool.ASTSearchAvailable(input.RepoDir) {
@@ -164,22 +170,13 @@ func IsAuthorizedSourcePath(filePath string, excludes []string) bool {
 }
 
 func safePath(filePath string) bool {
-	lower := strings.ToLower(filePath)
-	if allowedext.IsSecretPath(filePath) || path.Base(lower) == ".git-credentials" || strings.HasSuffix("/"+lower, "/.docker/config.json") {
+	if allowedext.IsProtectedSourcePath(filePath) {
 		return false
 	}
 	if !fs.ValidPath(filePath) || !filepath.IsLocal(filePath) || filePath == "." || strings.ContainsAny(filePath, "\\:\x00\r\n\t") {
 		return false
 	}
-	for component := range strings.SplitSeq(lower, "/") {
-		if component == ".." || component == ".git" || component == ".ssh" || component == ".aws" || component == ".gnupg" {
-			return false
-		}
-	}
-	base := path.Base(lower)
-	return base != ".env" && !strings.HasPrefix(base, ".env.") && base != ".netrc" && base != ".npmrc" &&
-		base != ".pypirc" && base != "credentials" && !strings.HasPrefix(base, "id_rsa") && !strings.HasPrefix(base, "id_ed25519") &&
-		!strings.HasSuffix(base, ".pem") && !strings.HasSuffix(base, ".key") && !strings.HasSuffix(base, ".p12") && !strings.HasSuffix(base, ".pfx")
+	return true
 }
 
 func (code *codeTools) execute(ctx context.Context, name string, args map[string]any) (Observation, error) {
@@ -190,6 +187,11 @@ func (code *codeTools) execute(ctx context.Context, name string, args map[string
 	observation := Observation{ToolName: name, Arguments: args, SourceKind: "code", Side: side, Revision: code.comparison.Head, Locations: []Location{}}
 	if side == "old" {
 		observation.Revision = code.comparison.Old
+	}
+	if name == "evidence_read" {
+		observation.SourceKind = "local_evidence"
+		observation.Side = ""
+		observation.Revision = ""
 	}
 	if name == "file_read_diff" {
 		observation.Side = ""

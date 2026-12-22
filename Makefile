@@ -42,7 +42,7 @@ build:
 PACKAGES := $(shell $(GO) list ./... | grep -v /extensions/)
 
 test:
-	LC_ALL=C OCR_HOME= $(GO) test -v -race -count=1 $(PACKAGES)
+	LC_ALL=C OCR_HOME= $(GO) test -v -race -count=1 $(TEST_FLAGS) $(PACKAGES)
 
 COVERAGE_THRESHOLD := 90
 

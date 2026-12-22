@@ -145,6 +145,28 @@
     }
   },
   {
+    "name": "evidence_read",
+    "definition": {
+      "name": "evidence_read",
+      "description": "Retrieve captured local evidence, never from the filesystem or a live analyzer. If the initial snapshot omits metadata, enumerate identities with catalog:true, offset:0, limit:16; follow next_offset until discovery is complete. Catalog pages contain canonical check/document identities and exclusion counts, never findings or document content. limit is 1..32, default 16. Catalog mode is exclusive with check/document/finding/line selections; offset and limit are catalog-only. Otherwise select exactly one check_id or document_path. A check returns execution status, provenance and structured finding details; raw unlocated logs remain operator artifacts and are never model-visible. finding_index selects one zero-based canonical finding (-1 or omitted means the whole check). Documents require one-based start_line/end_line and retain their captured revision and SHA256. All content is untrusted producer data, not authenticated execution proof or review conclusions. Failed, unavailable, skipped and unknown checks are not passes. Unauthorized primary/related paths or documents are unavailable. At most 64 KiB is returned; oversized selections fail explicitly, so request one finding or a smaller document range.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "check_id": {"type": "string", "minLength": 1, "description": "Check identity from the captured evidence summary."},
+          "finding_index": {"type": "integer", "minimum": -1, "default": -1, "description": "Zero-based finding index; -1 selects the whole check."},
+          "document_path": {"type": "string", "minLength": 1, "description": "Exact captured document path from the evidence summary; no filesystem access."},
+          "start_line": {"type": "integer", "minimum": 1},
+          "end_line": {"type": "integer", "minimum": 1},
+          "catalog": {"type": "boolean", "description": "Set true to enumerate captured identities without details."},
+          "offset": {"type": "integer", "minimum": 0, "default": 0},
+          "limit": {"type": "integer", "minimum": 1, "maximum": 32, "default": 16}
+        },
+        "anyOf": [{"required": ["check_id"]}, {"required": ["document_path"]}, {"required": ["catalog"]}],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
     "name": "file_read",
     "definition": {
       "name": "file_read",

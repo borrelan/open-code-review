@@ -1,10 +1,134 @@
 # Local analyzer evidence and structural search
 
-Run deterministic checks in the project's existing CI or isolated analysis job,
-then supply their results to OCR before model review. Keep the project's rules,
-exceptions and language tooling authoritative. This feature does not execute PR
-scripts, install analyzers, replace project checks, or remove changed files from
-the review.
+Collect deterministic checks locally or import results from existing CI before
+model review. OCR prepares a compact evidence snapshot, and the model verifies
+leads against source and callers before recommending changes. The project's
+rules, exceptions and language tooling remain authoritative across repositories.
+Analyzer reports are evidence, not review comments.
+
+## Automatic isolated collection
+
+Build the reference analysis image once, or use a project-prepared image that
+already contains the project's pinned tools and dependencies:
+
+```bash
+docker build -t ocr-analysis:local -f deploy/analysis/Dockerfile deploy/analysis
+ocr collect --from main --to HEAD --analysis-image ocr-analysis:local \
+  --evidence-artifacts /tmp/ocr-analysis-artifacts --output evidence.json
+ocr review --from main --to HEAD --evidence evidence.json
+```
+
+The equivalent combined entry runs collection before any model request:
+
+```bash
+ocr review --from main --to HEAD --collect --analysis-image ocr-analysis:local
+```
+
+The combined entry retains the bundle and reports outside the checkout in the
+native session directory by default, and prints the evidence path. Resume with
+that exact bundle using `--evidence` and `--resume`; collection does not rerun
+implicitly during resume. An explicit `--evidence-artifacts` selects storage.
+
+The reference image supplies JSCPD, Qlty, Semgrep, Ruff, and JavaScript analysis
+tools. It does not install a reviewed project's dependencies. Use a prepared
+project image or existing CI evidence for checks requiring those dependencies,
+language toolchains or fixtures. Missing tools and dependencies remain visible
+as unavailable or failed checks. Collection never pulls an image or installs
+project dependencies implicitly.
+
+OCR resolves the local image to its immutable ID. Checks run against captured
+Git objects in separate containers with no provider credentials, no network,
+an unprivileged user, read-only source, private writable workspace and bounded
+memory, CPU, processes, output and lifetime. Repository commands execute only
+inside this sandbox. Each check receives a fresh copy; the working checkout and
+other checks' workspaces are not modified. Submodules, symlinks and protected
+paths omitted from export are accounted for; their absence is not coverage.
+
+Discovery reuses existing project checks and configured analyzers. Supplemental
+duplication and structure checks fill gaps. A project can select exact checks,
+configuration inputs, native report formats and architecture context through
+`.opencodereview/checks.json`:
+
+```json
+{
+  "schema_version": 1,
+  "context_files": ["docs/decisions.md"],
+  "checks": [
+    {
+      "id": "project-check",
+      "tool": "npm",
+      "category": "contracts",
+      "command": ["npm", "run", "check"],
+      "format": "status",
+      "config_files": ["package.json", "package-lock.json"],
+      "timeout_seconds": 120
+    },
+    {
+      "id": "copy-paste",
+      "tool": "jscpd",
+      "category": "duplication",
+      "command": ["jscpd", ".", "--reporters", "json", "--output", "/out/clones"],
+      "format": "jscpd",
+      "report": "clones/jscpd-report.json",
+      "config_files": [".jscpd.json"],
+      "success_exit_codes": [0, 1]
+    }
+  ]
+}
+```
+
+An explicit profile replaces discovery so projects can avoid overlapping scans.
+Its commands are argv arrays, not host shell commands. A relative `report` is
+read below the container's private `/out`; omit it for stdout. List all required
+configuration inputs, including imported rule modules and lockfiles. A missing
+declared input prevents an unjustified successful result. Commands should be
+the project's check-only validation entrypoints. Build and test configuration,
+fixtures and diagnostics remain untrusted inputs to review.
+
+The profile and project documents come from the sealed policy revision, which
+defaults to the comparison base. For incremental reviews, pass the PR target
+branch with `--policy-ref` so a previously reviewed PR head does not become the
+policy authority. The snapshot records that policy revision separately from the
+comparison endpoints. Root commits have no inherited base policy.
+
+Root `AGENTS.md`, `CONTRIBUTING.md`, `docs/architecture.md`, and configured context
+files become bounded, digest-checked documents. The snapshot lists their
+identity and excerpts; the model can retrieve exact document ranges and
+individual findings using `evidence_read`. When metadata cannot fit in the
+initial prompt, `evidence_read` catalog pages expose the retained identities.
+Source-located diagnostics remain available to the model. Unlocated console
+output stays in operator artifacts and is withheld from model retrieval because
+its contents cannot be authorized by source path.
+
+`--reuse-evidence prior.json` reuses completed head checks only when the head,
+check identity, command/configuration, collector artifact and immutable image
+match. Use the same qualified collector binary for reusable CI/local results.
+It recomputes
+comparison classification against the current base. Failed or unknown checks
+are not reused as passes. Baseline execution status and provenance remain
+visible, including failures and reasons comparison is unavailable. Severity
+escalation or removal of suppression is a regression, rather than unchanged
+evidence. Source/configuration bindings in imported or CI
+bundles are producer assertions, not authenticated CI receipts.
+
+## Review breadth
+
+The review protocol covers duplication and appropriate reuse; smells,
+complexity and branch/state growth; language types and unused code; dependency
+cycles, layers and canonical ownership; ingress and generated contracts; tests
+and affected consumers; transactions, idempotency, concurrency, cancellation,
+recovery, resource bounds, security and performance. Tools establish specific
+signals and check outcomes. The model applies the relevant lenses, follows
+source relationships and explains a reachable consequence before recommending
+an owner-correct remedy. These lenses do not require a finding in every category.
+
+The snapshot consolidates identical evidence while retaining source references,
+marks new, existing, suppressed and unknown findings, and reports omissions and
+execution gaps. Similar text alone does not prove that sharing an abstraction
+is appropriate. Generic preferences do not override recorded project decisions.
+Start follow-up reads at the relevant symbol/range and expand when the behavior
+requires it. Every selected file's changes still receive review, including
+changes that no analyzer flags.
 
 ## Import a report before review
 
@@ -27,7 +151,9 @@ The normalized bundle records resolved comparison commits, analyzer identity,
 available versions and configuration digests, the exact source report digest,
 execution status and source locations. A reported failed or unknown execution
 stays failed or unknown. No results alone do not establish a successful check.
-Suppressed and baseline findings retain their classification.
+Suppressed and baseline findings retain their classification. Schema 2 adds
+check categories, related source locations, project documents and detail
+retrieval; existing schema-1 bundles remain readable.
 
 The importer supports repository-relative physical locations, including the
 conventional `%SRCROOT%` marker emitted by Semgrep. It preserves `version` or

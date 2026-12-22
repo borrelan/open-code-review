@@ -7,7 +7,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -112,34 +111,7 @@ func newEvidenceCommand() *cobra.Command {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			encoded, err := json.MarshalIndent(bundle, "", "  ")
-			if err != nil {
-				return fmt.Errorf("encode evidence JSON: %w", err)
-			}
-			encoded = append(encoded, '\n')
-			if len(encoded) > evidence.MaxBytes {
-				return fmt.Errorf("indented evidence JSON exceeds %d bytes", evidence.MaxBytes)
-			}
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			out, closeOut, err := resolveOutputWriter(opts.outputPath, "json")
-			if err != nil {
-				return err
-			}
-			defer func() {
-				if err := closeOut(); err != nil {
-					retErr = errors.Join(retErr, fmt.Errorf("close evidence output: %w", err))
-				}
-			}()
-			written, err := out.Write(encoded)
-			if err != nil {
-				return fmt.Errorf("write evidence JSON: %w", err)
-			}
-			if written != len(encoded) {
-				return fmt.Errorf("write evidence JSON: %w", io.ErrShortWrite)
-			}
-			return nil
+			return writeEvidenceBundle(ctx, bundle, opts.outputPath)
 		},
 	}
 	addRepoFlag(cmd, &opts.repoDir)

@@ -18,6 +18,7 @@ import (
 	"github.com/alibaba/open-code-review/internal/config/template"
 	"github.com/alibaba/open-code-review/internal/config/toolsconfig"
 	"github.com/alibaba/open-code-review/internal/diff"
+	"github.com/alibaba/open-code-review/internal/evidence"
 	"github.com/alibaba/open-code-review/internal/gitcmd"
 	"github.com/alibaba/open-code-review/internal/llm"
 	"github.com/alibaba/open-code-review/internal/llmloop"
@@ -28,6 +29,7 @@ import (
 )
 
 type Deps struct {
+	LocalEvidence   *evidence.Bundle
 	LLMClient       llm.LLMClient
 	Model           string
 	Language        string
@@ -93,7 +95,7 @@ func NewRunner(ctx context.Context, deps Deps, input Input) (*Runner, error) {
 	deps.Template.MemoryCompressionTask.Messages = slices.Clone(templateCopy.MemoryCompressionTask.Messages)
 	deps.Template.FinalRound.Messages = slices.Clone(templateCopy.FinalRound.Messages)
 	deps.Template.ApplyLanguage(deps.Language)
-	code, err := prepareCodeTools(ctx, input)
+	code, err := prepareCodeTools(ctx, input, deps.LocalEvidence)
 	if err != nil {
 		return nil, err
 	}
@@ -115,6 +117,9 @@ func NewRunner(ctx context.Context, deps Deps, input Input) (*Runner, error) {
 	}
 	if !tool.ASTSearchAvailable(input.RepoDir) {
 		definitions = slices.DeleteFunc(definitions, func(definition llm.ToolDef) bool { return definition.Function.Name == "ast_search" })
+	}
+	if deps.LocalEvidence == nil {
+		definitions = slices.DeleteFunc(definitions, func(definition llm.ToolDef) bool { return definition.Function.Name == "evidence_read" })
 	}
 	runner := &Runner{code: code, deps: deps, contexts: slices.Clone(input.Contexts), schemas: map[string]*jsonschema.Resolved{}, submissionStatus: "not_submitted"}
 	toolJSON, err := json.Marshal(definitions)

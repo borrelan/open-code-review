@@ -45,6 +45,12 @@ type reviewOptions struct {
 	background              string
 	backgroundFile          string
 	evidencePath            string
+	collectEvidence         bool
+	analysisImage           string
+	checksProfile           string
+	policyRef               string
+	evidenceArtifacts       string
+	reuseEvidence           string
 	localEvidence           *reviewEvidence
 	provider                string
 	model                   string
@@ -129,6 +135,11 @@ func init() {
 }
 
 func executeReviewContext(ctx context.Context, opts reviewOptions) (retErr error) {
+	if opts.collectEvidence {
+		if err := validateCollectionHost(opts.repoDir); err != nil {
+			return err
+		}
+	}
 	out, closeOut, err := resolveOutputWriter(opts.outputPath, opts.outputFormat)
 	if err != nil {
 		return err
@@ -190,14 +201,14 @@ func executeReviewContext(ctx context.Context, opts reviewOptions) (retErr error
 	if err != nil {
 		return fmt.Errorf("MAIN_TASK.tools: %w", err)
 	}
-	mainToolDefs = availableCodeToolDefs(mainToolDefs, cc.RepoDir)
+	mainToolDefs = availableReviewToolDefs(mainToolDefs, cc.RepoDir, opts.evidenceBundle())
 	var planToolDefs []llm.ToolDef
 	if plan := cc.Template.PlanTask; plan != nil {
 		planToolDefs, err = loadToolDefs(plan.ToolReferences)
 		if err != nil {
 			return fmt.Errorf("PLAN_TASK.tool_references: %w", err)
 		}
-		planToolDefs = availableCodeToolDefs(planToolDefs, cc.RepoDir)
+		planToolDefs = availableReviewToolDefs(planToolDefs, cc.RepoDir, opts.evidenceBundle())
 	}
 	rt, err := loadLLMRuntime(cc.Template, llm.ResolveOptions{
 		Provider: opts.provider,
@@ -248,6 +259,9 @@ func executeReviewContext(ctx context.Context, opts reviewOptions) (retErr error
 		return err
 	}
 	tools := buildToolRegistryWithCodeAccess(rt.Collector, codeTools.reader, codeTools.access)
+	if bundle := opts.evidenceBundle(); bundle != nil {
+		tools.Register(&tool.EvidenceReadProvider{Bundle: bundle})
+	}
 
 	var mcpClients []*mcp.Client
 	if snapshot == nil {

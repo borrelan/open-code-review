@@ -56,6 +56,37 @@ func abundantCapacityEvidence(t *testing.T) *evidence.Bundle {
 	return bounded
 }
 
+func partialEvidenceCapacity(t *testing.T) int {
+	t.Helper()
+	full := abundantCapacityEvidence(t).Context([]string{"example.go"}, evidence.MaxBytes)
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(full), &envelope); err != nil {
+		t.Fatal(err)
+	}
+	var checks []map[string]json.RawMessage
+	if err := json.Unmarshal(envelope["checks"], &checks); err != nil || len(checks) != 1 {
+		t.Fatalf("invalid capacity fixture checks: %s %v", full, err)
+	}
+	var findings, consolidated []json.RawMessage
+	if err := json.Unmarshal(checks[0]["findings"], &findings); err != nil || len(findings) != 8 {
+		t.Fatalf("full capacity fixture lost findings: %s %v", full, err)
+	}
+	if err := json.Unmarshal(envelope["consolidated"], &consolidated); err != nil || len(consolidated) != 8 {
+		t.Fatalf("full capacity fixture lost provenance: %s %v", full, err)
+	}
+	checks[0]["findings"], _ = json.Marshal(findings[:1])
+	envelope["checks"], _ = json.Marshal(checks)
+	envelope["consolidated"], _ = json.Marshal(consolidated[:1])
+	envelope["omitted"] = json.RawMessage("7")
+	one, err := json.Marshal(envelope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The admission owner uses at most two evidence bytes per residual token.
+	// Derive the fixture from the actual one-finding wire shape, including provenance.
+	return (len(one) + 33) / 2
+}
+
 func TestDispatchLocalEvidencePreservesFittingSingleton(t *testing.T) {
 	const diff = "@@ -1,2 +1,3 @@\n package example\n-const value = \"before\"\n+const value = \"CAPACITY_DIFF_BEGIN\"\n+const tail = \"CAPACITY_DIFF_END\""
 	const expectedSource = "Review <file path=\"example.go\">\n" + diff + "\n</file>"
@@ -66,7 +97,7 @@ func TestDispatchLocalEvidencePreservesFittingSingleton(t *testing.T) {
 		omitted  bool
 	}{
 		{"no context capacity", 1, true},
-		{"partial evidence capacity", 1000, false},
+		{"partial evidence capacity", partialEvidenceCapacity(t), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var controlMaxTokens, controlLimit, controlBaselineTokens int

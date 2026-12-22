@@ -117,7 +117,7 @@ func TestASTSearchObservationTruncationAndErrors(test *testing.T) {
 	writeSearchBoundaryFile(test, input.RepoDir, "after.go", "package main\nfunc f(){\n"+strings.Repeat("println(1)\n", 101)+"}\n")
 	git(test, input.RepoDir, "commit", "-qam", "many AST matches")
 	input.Resolution.ResolvedHead = git(test, input.RepoDir, "rev-parse", "HEAD")
-	code, err := prepareCodeTools(test.Context(), input)
+	code, err := prepareCodeTools(test.Context(), input, nil)
 	if err != nil {
 		test.Fatal(err)
 	}

@@ -66,7 +66,7 @@ func TestCanonicalBundle(t *testing.T) {
 	if err := b.Validate(baseSHA, strings.Repeat("e", 40)); err == nil {
 		t.Fatal("accepted mismatched head")
 	}
-	b.SchemaVersion = 2
+	b.SchemaVersion = 3
 	if err := b.Validate(baseSHA, headSHA); err == nil {
 		t.Fatal("accepted directly constructed unknown schema")
 	}
@@ -144,8 +144,8 @@ func TestLoadRejectsInvalidEnvelope(t *testing.T) {
 	raw, _ := json.Marshal(b)
 	for name, input := range map[string][]byte{
 		"trailing":      append(append([]byte{}, raw...), []byte(" {}")...),
-		"schema":        bytes.Replace(raw, []byte(`"schema_version":1`), []byte(`"schema_version":7`), 1),
-		"unknown field": bytes.Replace(raw, []byte(`"schema_version":1`), []byte(`"schema_version":1,"extra":true`), 1),
+		"schema":        bytes.Replace(raw, []byte(`"schema_version":2`), []byte(`"schema_version":7`), 1),
+		"unknown field": bytes.Replace(raw, []byte(`"schema_version":2`), []byte(`"schema_version":2,"extra":true`), 1),
 		"null":          []byte("null"), "malformed": []byte("{"), "oversize": bytes.Repeat([]byte(" "), MaxBytes+1),
 		"invalid utf8": append(raw, 0xff),
 	} {
@@ -210,7 +210,7 @@ func TestContextFilteringAndBounds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw = b.Context(nil, 1200)
+	raw = b.Context(nil, 2200)
 	if err := json.Unmarshal([]byte(raw), &full); err != nil {
 		t.Fatalf("bounded JSON: %v: %s", err, raw)
 	}
