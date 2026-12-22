@@ -180,10 +180,10 @@ func TestContextFilteringAndBounds(t *testing.T) {
 		Matched  int    `json:"matched"`
 		Omitted  int    `json:"omitted"`
 		Checks   []struct {
-			Version      string    `json:"version"`
-			ConfigSHA256 string    `json:"config_sha256"`
-			Scope        string    `json:"scope"`
-			Findings     []Finding `json:"findings"`
+			Version     string    `json:"version"`
+			ConfigKnown bool      `json:"config_known"`
+			Scope       string    `json:"scope"`
+			Findings    []Finding `json:"findings"`
 		} `json:"checks"`
 	}
 	raw := b.Context([]string{"src/a.go"}, 12288)
@@ -193,7 +193,7 @@ func TestContextFilteringAndBounds(t *testing.T) {
 	if full.Total != 2 || full.Matched != 1 || full.Omitted != 0 || len(full.Checks) != 1 || len(full.Checks[0].Findings) != 1 || full.Checks[0].Findings[0].Path != "src/a.go" {
 		t.Fatalf("selection: %s", raw)
 	}
-	if full.Checks[0].Version != "unknown" || full.Checks[0].ConfigSHA256 != "unknown" || full.Checks[0].Scope != "unknown" {
+	if full.Checks[0].Version != "unknown" || full.Checks[0].ConfigKnown || full.Checks[0].Scope != "unknown" {
 		t.Fatalf("invented provenance: %s", raw)
 	}
 	if !strings.Contains(full.Guidance, "untrusted") || !strings.Contains(full.Guidance, "coverage") || !strings.Contains(full.Guidance, "selected-file") {
@@ -255,8 +255,16 @@ func TestContextRetainsAllCheckClaims(t *testing.T) {
 		t.Fatalf("lost check claims: %s", raw)
 	}
 	for _, c := range rendered.Checks {
-		if c.Status != c.Tool || c.Version != "1" || c.ConfigSHA256 != strings.Repeat("f", 64) || c.ReportSHA256 != strings.Repeat("c", 64) || len(c.Findings) != 0 {
+		if c.Status != c.Tool || c.Version != "1" || !c.ConfigKnown || len(c.Findings) != 0 {
 			t.Fatalf("altered claim: %+v", c)
+		}
+		raw, err := b.Read(c.ID, -1, "", 0, 0, 12288)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var receipt Check
+		if err := json.Unmarshal([]byte(raw), &receipt); err != nil || receipt.ConfigSHA256 != strings.Repeat("f", 64) || receipt.ReportSHA256 != strings.Repeat("c", 64) {
+			t.Fatal("check digests unavailable from drilldown")
 		}
 	}
 	var failure struct {

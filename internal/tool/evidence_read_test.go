@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -295,8 +296,8 @@ func TestEvidenceReadBoundedOutputAndIndexIdentity(t *testing.T) {
 		bundle.Checks[0].Findings = append(bundle.Checks[0].Findings, finding)
 	}
 	provider := &EvidenceReadProvider{Bundle: bundle}
-	if got, err := provider.Execute(t.Context(), map[string]any{"check_id": "lint"}); err == nil || got != "" || !strings.Contains(err.Error(), "smaller selection") {
-		t.Fatalf("oversized check: %q %v", got, err)
+	if got, err := provider.Execute(t.Context(), map[string]any{"check_id": "lint"}); err != nil || len(got) > 65536 || !strings.Contains(got, `"kind":"check_metadata"`) || !strings.Contains(got, `"findings_omitted":41`) {
+		t.Fatalf("oversized check metadata: %q %v", got, err)
 	}
 	got, err := provider.Execute(t.Context(), map[string]any{"check_id": "lint", "finding_index": 0})
 	if err != nil || len(got) > 65536 {
@@ -314,5 +315,110 @@ func TestEvidenceReadBoundedOutputAndIndexIdentity(t *testing.T) {
 	}
 	if got, err := provider.Execute(t.Context(), map[string]any{"document_path": "docs/guide.md", "start_line": 1, "end_line": 1}); err != nil || len(got) > 65536 {
 		t.Fatalf("narrow document: %q %v", got, err)
+	}
+}
+
+func TestEvidenceReadLargeImportedCheckMetadata(t *testing.T) {
+	bundle := readEvidenceFixture(t)
+	check := &bundle.Checks[0]
+	check.Version = "native 1.2"
+	check.ConfigSHA256 = strings.Repeat("d", 64)
+	check.Summary = strings.Repeat("Complete provenance remains retrievable. ", 70)
+	check.Details = "OPERATOR_PRIVATE_SENTINEL excluded.go"
+	check.Baseline = &evidence.Baseline{Revision: bundle.BaseSHA, Status: "failed", Version: "native 1.1", ConfigSHA256: strings.Repeat("e", 64), ReportSHA256: strings.Repeat("f", 64), State: "unavailable", Reason: "Base execution failed; comparison is unavailable."}
+	for index := 0; index < 40; index++ {
+		finding := check.Findings[0]
+		finding.StartLine = index + 10
+		finding.EndLine = index + 10
+		finding.Message = strings.Repeat("x", 4000)
+		check.Findings = append(check.Findings, finding)
+	}
+	raw, err := json.Marshal(bundle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	imported, err := evidence.Load(strings.NewReader(string(raw)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := imported.Digest()
+	if before == "" {
+		t.Fatal("fixture was not admitted")
+	}
+	selected := imported.Checks[0]
+	selected.Details = ""
+	structured, err := json.Marshal(selected)
+	if err != nil || len(structured) <= 65536 {
+		t.Fatalf("fixture does not reach metadata fallback: %d %v", len(structured), err)
+	}
+	provider := &EvidenceReadProvider{Bundle: imported, AllowPath: func(string) bool { return true }}
+	got, err := provider.Execute(t.Context(), map[string]any{"check_id": "lint"})
+	if err != nil || len(got) > 65536 || !json.Valid([]byte(got)) {
+		t.Fatalf("large check header: %q %v", got, err)
+	}
+	var header struct {
+		Kind     string         `json:"kind"`
+		Metadata evidence.Check `json:"metadata"`
+		Omitted  int            `json:"findings_omitted"`
+	}
+	if err := json.Unmarshal([]byte(got), &header); err != nil {
+		t.Fatal(err)
+	}
+	want := selected
+	want.Findings = nil
+	if header.Kind != "check_metadata" || header.Omitted != len(selected.Findings) || !reflect.DeepEqual(header.Metadata, want) {
+		t.Fatalf("large check lost exact metadata: %+v", header)
+	}
+	for _, private := range []string{"OPERATOR_PRIVATE_SENTINEL", "TYPE_SENTINEL", strings.Repeat("x", 100)} {
+		if strings.Contains(got, private) {
+			t.Fatal("metadata exposed logs or omitted finding bodies")
+		}
+	}
+	index := len(selected.Findings) - 1
+	actual, err := provider.Execute(t.Context(), map[string]any{"check_id": "lint", "finding_index": index})
+	expected, expectedErr := imported.Read("lint", index, "", 0, 0, 65536)
+	if err != nil || expectedErr != nil || actual != expected {
+		t.Fatalf("metadata fallback shifted indexed read: %v %v", err, expectedErr)
+	}
+	if imported.Digest() != before {
+		t.Fatal("metadata fallback mutated canonical bundle")
+	}
+	for _, location := range []string{"primary", "related"} {
+		negative := *imported
+		negative.Checks = append([]evidence.Check(nil), imported.Checks...)
+		negative.Checks[0].Findings = append([]evidence.Finding(nil), imported.Checks[0].Findings...)
+		last := len(negative.Checks[0].Findings) - 1
+		if location == "primary" {
+			negative.Checks[0].Findings[last].Path = "blocked.go"
+		} else {
+			negative.Checks[0].Findings[last].Related = []evidence.Location{{Path: "blocked.go", StartLine: 1, EndLine: 1}}
+		}
+		denied := &EvidenceReadProvider{Bundle: &negative, AllowPath: func(path string) bool { return path != "blocked.go" }}
+		if got, err := denied.Execute(t.Context(), map[string]any{"check_id": "lint"}); err == nil || got != "" || !strings.Contains(err.Error(), "unavailable") {
+			t.Fatalf("%s authorization skipped by metadata fallback: %q %v", location, got, err)
+		}
+	}
+}
+
+func TestEvidenceReadSmallCheckRepresentation(t *testing.T) {
+	bundle := readEvidenceFixture(t)
+	got, err := (&EvidenceReadProvider{Bundle: bundle}).Execute(t.Context(), map[string]any{"check_id": "lint"})
+	want, wantErr := bundle.Read("lint", -1, "", 0, 0, 65536)
+	if err != nil || wantErr != nil || got != want {
+		t.Fatalf("ordinary small check changed representation: %q %v %v", got, err, wantErr)
+	}
+}
+
+func TestEvidenceReadOversizedFindingStillFails(t *testing.T) {
+	bundle := readEvidenceFixture(t)
+	for index := 0; index < 32; index++ {
+		bundle.Checks[0].Findings[0].Related = append(bundle.Checks[0].Findings[0].Related, evidence.Location{Path: strings.Repeat("p", 3000) + fmt.Sprintf("%02d.go", index), StartLine: 1, EndLine: 1})
+	}
+	if err := bundle.Validate(bundle.BaseSHA, bundle.HeadSHA); err != nil {
+		t.Fatal(err)
+	}
+	got, err := (&EvidenceReadProvider{Bundle: bundle}).Execute(t.Context(), map[string]any{"check_id": "lint", "finding_index": 0})
+	if err == nil || got != "" || !strings.Contains(err.Error(), "smaller selection") {
+		t.Fatalf("oversized finding unexpectedly became metadata: %q %v", got, err)
 	}
 }

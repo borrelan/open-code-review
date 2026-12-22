@@ -20,14 +20,28 @@ import (
 )
 
 func gitFixture(t *testing.T, dir string, args ...string) string {
+	return gitFixtureInput(t, dir, "", args...)
+}
+
+func gitFixtureInput(t *testing.T, dir, input string, args ...string) string {
 	t.Helper()
 	cmd := exec.Command("git", append([]string{"-c", "user.name=OCR", "-c", "user.email=ocr@example.test", "-c", "commit.gpgsign=false"}, args...)...)
 	cmd.Dir = dir
+	cmd.Stdin = strings.NewReader(input)
 	raw, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("git %v: %s: %v", args, raw, err)
 	}
 	return strings.TrimSpace(string(raw))
+}
+
+func commitFixtureEntry(t *testing.T, repo, parent, mode, name, content string) string {
+	t.Helper()
+	blob := gitFixtureInput(t, repo, content, "hash-object", "-w", "--stdin")
+	entries := gitFixture(t, repo, "ls-tree", "-z", parent)
+	entries += mode + " blob " + blob + "\t" + name + "\x00"
+	tree := gitFixtureInput(t, repo, entries, "mktree", "-z")
+	return gitFixtureInput(t, repo, "portable fixture entry\n", "commit-tree", tree, "-p", parent)
 }
 
 func fixtureWrite(t *testing.T, dir, path, content string) {
@@ -67,61 +81,12 @@ func fakeDocker(t *testing.T, mode string) string {
 	t.Helper()
 	dir := t.TempDir()
 	log := filepath.Join(dir, "calls.jsonl")
-	script := `#!/usr/bin/python3
-import sys,os,json,time
-root=os.path.dirname(os.path.realpath(__file__))
-a=sys.argv[1:]
-with open(root+'/calls.jsonl','a') as f: f.write(json.dumps({'args':a,'env':dict(os.environ)})+'\n')
-state=root+'/state.json'
-image='sha256:'+'a'*64
-cid='b'*64
-if a[:2]==['image','inspect']:
- if MODE=='missing-image': sys.exit(1)
- print(image);sys.exit(0)
-if a and a[0]=='create':
- source=next(x for x in a if x.startswith('type=bind,'))
- source=source.split('src=',1)[1].split(',',1)[0]
- with open(source+'/example.go') as f: content=f.read()
- with open(state,'w') as f: json.dump({'content':content,'source':source},f)
- print(cid);sys.exit(1 if MODE=='create-error' else 0)
-if a[:2]==['container','ls']:
- print(cid);sys.exit(0)
-if a[:2]==['start','--attach']:
- mode=MODE
- if mode=='tsc': sys.stderr.write('OCR_LOCALCHECK_VERSION=Version 5.9.3\n')
- elif mode=='versionfallback': sys.stderr.write('OCR_LOCALCHECK_VERSION=\x1b[31mfixture-lint 9.1\x1b[0m\n')
- else: sys.stderr.write('OCR_LOCALCHECK_VERSION=\n')
- if mode=='tsc':
-  sys.stdout.write('/workspace/example.ts(2,1): error TS2322: Type string is not assignable to type number.\nUNLOCATED_TS_OUTPUT\n')
-  sys.stderr.write('UNLOCATED_TS_STDERR\n')
-  sys.exit(0)
- if mode=='diagnostic':
-  sys.stdout.write('\x1b[31mcompiler failure\x1b[0m\x00'+(' detail '*4000))
-  sys.stderr.write('\x1b[32mstderr diagnostic\x1b[0m\x07')
-  sys.exit(0)
- if mode=='timeout': time.sleep(10)
- if mode=='overflow': sys.stdout.write('x'*(8*1024*1024+1));sys.exit(0)
- with open(state) as f: st=json.load(f)
- line=3 if st['content'].startswith('// inserted') else 2
- report={'version':'2.1.0','runs':[{'tool':{'driver':{'name':'fixture-lint','version':'1'}},'results':[{'ruleId':'R1','message':{'text':'Finding'},'locations':[{'physicalLocation':{'artifactLocation':{'uri':'example.go'},'region':{'startLine':line}}}]}]}]}
- if mode=='versionfallback': del report['runs'][0]['tool']['driver']['version']
- if mode=='absolute': report['runs'][0]['results'][0]['locations'][0]['physicalLocation']['artifactLocation']['uri']='/workspace/example.go'
- if mode=='base-failed-empty': report['runs'][0]['results']=[]
- print(json.dumps(report));sys.exit(0)
-if a[:2]==['container','inspect']:
- if MODE=='inspect-error': sys.exit(1)
- with open(state) as f: st=json.load(f)
- base_failed=MODE=='base-failed-empty' and not st['content'].startswith('// inserted')
- print(json.dumps({'ExitCode':2 if MODE in ['failed','tsc'] or base_failed else 0,'Running':False,'Error':''}));sys.exit(0)
-if a[:2]==['rm','--force']: sys.exit(0)
-sys.exit(9)
-`
-	script = strings.ReplaceAll(script, "MODE", strconvQuote(mode))
-	fixtureWrite(t, dir, "docker", script)
-	if err := os.Chmod(filepath.Join(dir, "docker"), 0755); err != nil {
-		t.Fatal(err)
-	}
+	fixtureExecutable(t, dir, "docker", localcheckProcessFixture{Kind: "docker", Mode: mode})
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	selected, err := exec.LookPath("docker")
+	if err != nil || filepath.Dir(selected) != dir {
+		t.Fatalf("portable Docker fixture was not selected: %q %v", selected, err)
+	}
 	return log
 }
 
@@ -344,12 +309,10 @@ func TestExportOmitsSecretsAndLinks(t *testing.T) {
 		fixtureWrite(t, repo, p, "PROTECTED_FIXTURE_CONTENT")
 	}
 	fixtureWrite(t, repo, "src/credentials/package.go", "package credentials\n")
-	if err := os.Symlink("example.go", filepath.Join(repo, "link.go")); err != nil {
-		t.Fatal(err)
-	}
 	gitFixture(t, repo, "add", ".")
 	gitFixture(t, repo, "commit", "-qm", "links")
 	head := gitFixture(t, repo, "rev-parse", "HEAD")
+	head = commitFixtureEntry(t, repo, head, "120000", "link.go", "example.go")
 	runner, err := analysisRunner(t.Context(), Options{RepoDir: repo})
 	if err != nil {
 		t.Fatal(err)
@@ -413,11 +376,14 @@ func TestProfileValidationAndDiscovery(t *testing.T) {
 
 func TestCollectRejectsRepositoryDocker(t *testing.T) {
 	repo, base, head := collectorRepo(t)
-	fixtureWrite(t, repo, "docker", "#!/bin/sh\nexit 99\n")
-	_ = os.Chmod(filepath.Join(repo, "docker"), 0755)
+	marker := filepath.Join(t.TempDir(), "repository-docker-executed")
+	fixtureExecutable(t, repo, "docker", localcheckProcessFixture{Kind: "marker", Marker: marker})
 	t.Setenv("PATH", repo+string(os.PathListSeparator)+os.Getenv("PATH"))
 	if _, err := Collect(context.Background(), Options{RepoDir: repo, BaseSHA: base, HeadSHA: head, Image: "checks:local"}); err == nil {
 		t.Fatal("repository-controlled Docker executable admitted")
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("repository-controlled Docker executable ran on the host")
 	}
 }
 
@@ -669,10 +635,7 @@ func TestRepositoryGitExecutableIsNeverExecuted(t *testing.T) {
 	repo, base, head := collectorRepo(t)
 	fakeDocker(t, "")
 	sentinel := filepath.Join(t.TempDir(), "host-executed")
-	fixtureWrite(t, repo, "git", "#!/bin/sh\ntouch '"+sentinel+"'\nexit 99\n")
-	if err := os.Chmod(filepath.Join(repo, "git"), 0755); err != nil {
-		t.Fatal(err)
-	}
+	fixtureExecutable(t, repo, "git", localcheckProcessFixture{Kind: "marker", Marker: sentinel})
 	t.Setenv("PATH", repo+string(os.PathListSeparator)+os.Getenv("PATH"))
 	if err := ValidateHostGit(repo); err == nil {
 		t.Fatal("public Git qualification admitted a repository-local executable")
@@ -692,10 +655,7 @@ func TestValidateHostGitOnlyQualifiesExternalBinary(t *testing.T) {
 	repo := t.TempDir()
 	binaryDir := t.TempDir()
 	sentinel := filepath.Join(binaryDir, "executed")
-	fixtureWrite(t, binaryDir, "git", "#!/bin/sh\ntouch '"+sentinel+"'\nexit 99\n")
-	if err := os.Chmod(filepath.Join(binaryDir, "git"), 0755); err != nil {
-		t.Fatal(err)
-	}
+	fixtureExecutable(t, binaryDir, "git", localcheckProcessFixture{Kind: "marker", Marker: sentinel})
 	t.Setenv("PATH", binaryDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	for _, root := range []string{repo, ""} {
 		if err := ValidateHostGit(root); err != nil {
@@ -724,10 +684,7 @@ func TestExportRejectsUnsafeTrackedPathAndBoundsLargeFiles(t *testing.T) {
 	if s.Omitted != 1 {
 		t.Fatal("oversized blob was not explicitly omitted")
 	}
-	fixtureWrite(t, repo, "unsafe\nname.go", "bad path")
-	gitFixture(t, repo, "add", ".")
-	gitFixture(t, repo, "commit", "-qm", "unsafe")
-	sha = gitFixture(t, repo, "rev-parse", "HEAD")
+	sha = commitFixtureEntry(t, repo, sha, "100644", "unsafe\nname.go", "bad path")
 	if _, err := exportTree(t.Context(), r, repo, sha, t.TempDir()); err == nil {
 		t.Fatal("unsafe tracked path reached the sandbox")
 	}

@@ -19,6 +19,12 @@ type EvidenceReadProvider struct {
 	AllowPath func(string) bool
 }
 
+type evidenceCheckMetadata struct {
+	Kind            string         `json:"kind"`
+	Metadata        evidence.Check `json:"metadata"`
+	FindingsOmitted int            `json:"findings_omitted"`
+}
+
 func (provider *EvidenceReadProvider) Tool() Tool { return EvidenceRead }
 
 func (provider *EvidenceReadProvider) Execute(ctx context.Context, args map[string]any) (string, error) {
@@ -161,9 +167,6 @@ func (provider *EvidenceReadProvider) Execute(ctx context.Context, args map[stri
 		}
 		content = string(encoded)
 	}
-	if len(content) > evidenceReadMaxBytes {
-		return "", fmt.Errorf("evidence selection exceeds 64 KiB; request a smaller selection")
-	}
 	if provider.AllowPath != nil {
 		allowed := true
 		allowFinding := func(finding evidence.Finding) {
@@ -190,6 +193,21 @@ func (provider *EvidenceReadProvider) Execute(ctx context.Context, args map[stri
 		if !allowed {
 			return "", fmt.Errorf("evidence selection is unavailable in the authorized source scope")
 		}
+	}
+	if wholeCheck && len(content) > evidenceReadMaxBytes {
+		metadata := selectedCheck
+		metadata.Findings = nil
+		encoded, err := json.Marshal(evidenceCheckMetadata{Kind: "check_metadata", Metadata: metadata, FindingsOmitted: len(selectedCheck.Findings)})
+		if err != nil {
+			return "", fmt.Errorf("encode check metadata: %w", err)
+		}
+		content = string(encoded)
+	}
+	if len(content) > evidenceReadMaxBytes {
+		return "", fmt.Errorf("evidence selection exceeds 64 KiB; request a smaller selection")
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 	return content, nil
 }

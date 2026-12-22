@@ -251,16 +251,28 @@ func TestConsolidatedSnapshotProvenance(t *testing.T) {
 			} `json:"sources"`
 		} `json:"consolidated"`
 		Documents []struct {
-			Path    string `json:"path"`
-			SHA256  string `json:"sha256"`
-			Excerpt string `json:"excerpt"`
+			Path           string `json:"path"`
+			Excerpt        string `json:"excerpt"`
+			ExcerptOmitted bool   `json:"excerpt_omitted"`
 		} `json:"documents"`
 	}
 	if err := json.Unmarshal([]byte(raw), &output); err != nil {
 		t.Fatal(err)
 	}
-	if output.Matched != 2 || len(output.Consolidated) != 1 || len(output.Consolidated[0].Sources) != 2 || len(output.Documents) != 1 || output.Documents[0].SHA256 != policyDocument().SHA256 || !strings.Contains(output.Documents[0].Excerpt, "Review contracts") {
+	if output.Matched != 2 || len(output.Consolidated) != 1 || len(output.Consolidated[0].Sources) != 2 || len(output.Documents) != 1 || output.Documents[0].Path != policyDocument().Path || output.Documents[0].ExcerptOmitted || output.Documents[0].Excerpt != policyDocument().Content {
 		t.Fatalf("lost snapshot data: %s", raw)
+	}
+	docRaw, err := b.Read("", -1, output.Documents[0].Path, 1, 3, 12288)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var receipt struct {
+		SHA256   string `json:"sha256"`
+		Revision string `json:"revision"`
+		Content  string `json:"content"`
+	}
+	if err := json.Unmarshal([]byte(docRaw), &receipt); err != nil || receipt.SHA256 != policyDocument().SHA256 || receipt.Revision != baseSHA || receipt.Content != policyDocument().Content {
+		t.Fatal("policy integrity/content unavailable from drilldown")
 	}
 	for _, s := range output.Consolidated[0].Sources {
 		if s.CheckID == "" || s.RuleID != "R1" {

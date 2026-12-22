@@ -80,17 +80,23 @@ func (b *Bundle) validateDocuments() error {
 }
 
 type contextCheck struct {
-	ID           string            `json:"id"`
-	Tool         string            `json:"tool"`
-	Version      string            `json:"version"`
-	Category     string            `json:"category"`
-	ConfigSHA256 string            `json:"config_sha256"`
-	ReportSHA256 string            `json:"report_sha256"`
-	Scope        string            `json:"scope"`
-	Summary      string            `json:"summary,omitempty"`
-	Status       string            `json:"status"`
-	Baseline     *Baseline         `json:"baseline,omitempty"`
-	Findings     []json.RawMessage `json:"findings"`
+	ID             string            `json:"id"`
+	Tool           string            `json:"tool"`
+	Version        string            `json:"version"`
+	Category       string            `json:"category"`
+	ConfigKnown    bool              `json:"config_known"`
+	Scope          string            `json:"scope"`
+	Summary        string            `json:"summary,omitempty"`
+	SummaryOmitted bool              `json:"summary_omitted,omitempty"`
+	Status         string            `json:"status"`
+	Baseline       *contextBaseline  `json:"baseline,omitempty"`
+	Findings       []json.RawMessage `json:"findings"`
+}
+
+type contextBaseline struct {
+	Status string `json:"status"`
+	State  string `json:"state"`
+	Reason string `json:"reason"`
 }
 
 type evidenceSource struct {
@@ -105,10 +111,7 @@ type consolidatedFinding struct {
 }
 
 type contextDocument struct {
-	ID             string `json:"id"`
 	Path           string `json:"path"`
-	Revision       string `json:"revision"`
-	SHA256         string `json:"sha256"`
 	Excerpt        string `json:"excerpt"`
 	ExcerptOmitted bool   `json:"excerpt_omitted"`
 }
@@ -209,9 +212,9 @@ func matchesFinding(f Finding, paths map[string]bool, all bool) bool {
 	return false
 }
 
-// Context always keeps all check and document identities. Whole findings and
-// excerpts compete for the remaining budget; insufficient metadata space is an
-// explicit failure, never a partial claim about coverage.
+// Context retains check status and document retrieval paths. Whole findings and
+// bounded policy excerpts compete for the remaining budget; insufficient metadata
+// space is an explicit failure, never a partial claim about coverage.
 func (b *Bundle) Context(paths []string, maxBytes int) string {
 	if b == nil || maxBytes <= 0 {
 		return ""
@@ -250,8 +253,17 @@ func (b *Bundle) Context(paths []string, maxBytes int) string {
 			}
 			return s
 		}
-		out.Checks[i] = contextCheck{ID: id, Tool: c.Tool, Version: unknown(c.Version), Category: unknown(c.Category), ConfigSHA256: unknown(c.ConfigSHA256), ReportSHA256: c.ReportSHA256, Scope: unknown(c.Scope), Summary: c.Summary, Status: c.Status, Findings: []json.RawMessage{}}
-		out.Checks[i].Baseline = c.Baseline
+		summary := c.Summary
+		if len(summary) > 160 {
+			summary = summary[:160]
+			for !utf8.ValidString(summary) {
+				summary = summary[:len(summary)-1]
+			}
+		}
+		out.Checks[i] = contextCheck{ID: id, Tool: c.Tool, Version: unknown(c.Version), Category: unknown(c.Category), ConfigKnown: c.ConfigSHA256 != "", Scope: unknown(c.Scope), Summary: summary, SummaryOmitted: len(summary) < len(c.Summary), Status: c.Status, Findings: []json.RawMessage{}}
+		if c.Baseline != nil {
+			out.Checks[i].Baseline = &contextBaseline{Status: c.Baseline.Status, State: c.Baseline.State, Reason: c.Baseline.Reason}
+		}
 		out.Total += len(c.Findings)
 		for j, f := range c.Findings {
 			if !matchesFinding(f, selected, paths == nil) {
@@ -281,7 +293,7 @@ func (b *Bundle) Context(paths []string, maxBytes int) string {
 	})
 	out.Omitted = out.Matched
 	for _, doc := range b.Documents {
-		out.Documents = append(out.Documents, contextDocument{ID: doc.SHA256, Path: doc.Path, Revision: doc.Revision, SHA256: doc.SHA256, ExcerptOmitted: doc.Content != ""})
+		out.Documents = append(out.Documents, contextDocument{Path: doc.Path, ExcerptOmitted: doc.Content != ""})
 	}
 	raw, _ := json.Marshal(out)
 	if len(raw) > maxBytes {

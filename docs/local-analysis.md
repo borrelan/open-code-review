@@ -96,6 +96,13 @@ files become bounded, digest-checked documents. The snapshot lists their
 identity and excerpts; the model can retrieve exact document ranges and
 individual findings using `evidence_read`. When metadata cannot fit in the
 initial prompt, `evidence_read` catalog pages expose the retained identities.
+The initial snapshot keeps check outcomes, comparison states and source leads
+compact. Full execution hashes, configuration and report provenance remain in
+the bundle and check drilldown. Shortened summaries and document excerpts carry
+explicit omission indicators.
+When a whole check exceeds the tool's response limit, it returns a
+`check_metadata` response with the full check metadata and an explicit count of
+omitted findings. Select a zero-based `finding_index` to read a finding separately.
 Source-located diagnostics remain available to the model. Unlocated console
 output stays in operator artifacts and is withheld from model retrieval because
 its contents cannot be authorized by source path.
@@ -126,6 +133,11 @@ The snapshot consolidates identical evidence while retaining source references,
 marks new, existing, suppressed and unknown findings, and reports omissions and
 execution gaps. Similar text alone does not prove that sharing an abstraction
 is appropriate. Generic preferences do not override recorded project decisions.
+Mechanical diagnostics stay in supporting evidence unless a comment adds a
+distinct material behavior, ownership or maintenance consequence, or applicable
+project review policy explicitly requests those comments. Review severity follows
+demonstrated impact rather than an analyzer's level. A settled contract calls for
+the smallest appropriate correction, rather than incompatible speculative redesign.
 Start follow-up reads at the relevant symbol/range and expand when the behavior
 requires it. Every selected file's changes still receive review, including
 changes that no analyzer flags.

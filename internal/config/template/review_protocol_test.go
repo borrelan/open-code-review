@@ -32,6 +32,19 @@ func TestReviewEvidenceProtocolAcrossStages(t *testing.T) {
 				t.Errorf("%s missing applicable boundary obligation %q", name, required)
 			}
 		}
+		for obligation, fragments := range map[string][]string{
+			"comment signal":                    {"source-supported material consequence", "relevant cross-owner relationship"},
+			"mechanical diagnostic boundary":    {"unused imports or formatting", "supporting evidence", "distinct consequential behavior, ownership or maintenance problem"},
+			"explicit project review authority": {"unless applicable project review policy explicitly requests those comments"},
+			"severity from impact":              {"severity by demonstrated impact, not analyzer level"},
+			"settled contract remedy":           {"settled behavioral contract", "smallest appropriate fix", "rather than incompatible speculative redesign alternatives"},
+		} {
+			for _, fragment := range fragments {
+				if !strings.Contains(text, fragment) {
+					t.Errorf("%s lost %s", name, obligation)
+				}
+			}
+		}
 	}
 	grouping := review.GroupingTask.Messages[0].Content
 	for _, required := range []string{"snapshot", "every selected file", "failed", "untrusted", "recorded project decisions"} {
