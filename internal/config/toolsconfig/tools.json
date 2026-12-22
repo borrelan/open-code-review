@@ -128,6 +128,23 @@
     }
   },
   {
+    "name": "ast_search",
+    "definition": {
+      "name": "ast_search",
+      "description": "Search one explicit file for a structural syntax pattern using ast-grep. Reads the selected review version through file_read's source owner, never the live checkout for a pinned revision. Specify file_path, a built-in ast-grep language, and pattern (for example println($$$ARGS) in Go). This is syntax matching, not semantic or type-equivalence analysis. Output includes one-based MATCH_RANGE start/end lines and numbered match excerpts. No matches found means a successful empty search; unavailable tooling, malformed patterns, unsupported languages and unreadable input are errors. Limits: input 2 MiB checked after the complete FileReader read, pattern 4096 bytes, language 64 bytes, timeout 10 seconds, 100 returned matches, 512 bytes per match, and 64 KiB total output. Truncation is explicit. Narrow the pattern to inspect omitted results.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "file_path": {"type": "string", "minLength": 1, "description": "One explicit repository-relative code path. Traversal, secret and Git metadata paths are unavailable."},
+          "language": {"type": "string", "minLength": 1, "maxLength": 64, "description": "Explicit built-in ast-grep language, such as go, python or typescript. No control characters."},
+          "pattern": {"type": "string", "minLength": 1, "maxLength": 4096, "description": "Structural pattern, at most 4096 UTF-8 bytes. Metavariables use ast-grep syntax; text is not a shell command."}
+        },
+        "required": ["file_path", "language", "pattern"],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
     "name": "file_read",
     "definition": {
       "name": "file_read",

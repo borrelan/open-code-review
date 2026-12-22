@@ -27,6 +27,7 @@ import (
 
 var revisionPattern = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
 var numberedLine = regexp.MustCompile(`^(\d+)\|`)
+var astMatchRange = regexp.MustCompile(`^MATCH_RANGE: ([0-9]+)-([0-9]+)$`)
 
 type codeTools struct {
 	runner     *gitcmd.Runner
@@ -79,9 +80,8 @@ func prepareCodeTools(ctx context.Context, input Input) (*codeTools, error) {
 	}
 	result := &codeTools{runner: gitRunner, registry: tool.NewRegistry(), comparison: comparison,
 		allowed: map[string]map[string]bool{}, diffs: map[string]model.Diff{}, scope: []Change{}}
-	filter := &rules.FileFilter{Exclude: input.ExcludePatterns}
 	authorized := func(name string) bool {
-		return safePath(name) && diff.ProviderDirPrefix(name) == "" && !filter.IsUserExcluded(name)
+		return IsAuthorizedSourcePath(name, input.ExcludePatterns)
 	}
 	if input.Snapshot != nil && len(input.Snapshot.Omitted) != 0 {
 		result.omitted = maps.Clone(input.Snapshot.Omitted)
@@ -143,6 +143,11 @@ func prepareCodeTools(ctx context.Context, input Input) (*codeTools, error) {
 	}
 	result.registry.Register(&tool.FileReadProvider{Access: access})
 	result.registry.Register(&tool.CodeSearchProvider{Access: access})
+	if tool.ASTSearchAvailable(input.RepoDir) {
+		structural := tool.NewASTSearch(&current)
+		structural.Access = access
+		result.registry.Register(structural)
+	}
 	patches := tool.NewFileReadDiff(tool.NewDiffMap(diffMap))
 	patches.Omitted = result.omitted
 	result.registry.Register(patches)
@@ -152,6 +157,10 @@ func prepareCodeTools(ctx context.Context, input Input) (*codeTools, error) {
 
 func (code *codeTools) allowsChange(change model.Diff) bool {
 	return (change.IsNew || code.allowed["old"][change.OldPath]) && (change.IsDeleted || code.allowed["new"][change.NewPath])
+}
+
+func IsAuthorizedSourcePath(filePath string, excludes []string) bool {
+	return safePath(filePath) && diff.ProviderDirPrefix(filePath) == "" && !(&rules.FileFilter{Exclude: excludes}).IsUserExcluded(filePath)
 }
 
 func safePath(filePath string) bool {
@@ -186,7 +195,7 @@ func (code *codeTools) execute(ctx context.Context, name string, args map[string
 		observation.Side = ""
 		observation.Revision = ""
 	}
-	if name == "file_read" {
+	if name == "file_read" || name == "ast_search" {
 		filePath, _ := args["file_path"].(string)
 		if !code.allowed[side][filePath] {
 			observation.ErrorClass = "unavailable"
@@ -237,6 +246,10 @@ func (code *codeTools) execute(ctx context.Context, name string, args map[string
 	}
 	observation.ReturnedContent = content
 	if err != nil {
+		var astError *tool.ASTSearchError
+		if errors.As(err, &astError) {
+			observation.ErrorClass = "tool_error"
+		}
 		return observation, err
 	}
 	if !utf8.ValidString(content) {
@@ -246,7 +259,7 @@ func (code *codeTools) execute(ctx context.Context, name string, args map[string
 	if strings.HasPrefix(content, "Error:") || strings.Contains(content, "\nError:") || strings.Contains(content, "\nWarning:") {
 		observation.ErrorClass = "tool_error"
 	}
-	if name == "file_read" {
+	if name == "file_read" || name == "ast_search" {
 		headers := strings.SplitN(stripSide(content), "\n", 4)
 		observation.Truncated = len(headers) > 1 && headers[1] == "IS_TRUNCATED: true"
 	} else if name == "code_search" {
@@ -254,10 +267,25 @@ func (code *codeTools) execute(ctx context.Context, name string, args map[string
 	}
 	if observation.Truncated {
 		observation.Continuation = "Narrow the line range or file_patterns and read again."
+		if name == "ast_search" {
+			observation.Continuation = "Narrow the structural pattern to inspect omitted matches or excerpts."
+		}
 	}
 	if hasExcerpts {
 		observation.Truncated = true
 		observation.Continuation = strings.TrimSpace(observation.Continuation + " " + tool.SearchExcerptHint)
+	}
+	if name == "ast_search" {
+		filePath, _ := args["file_path"].(string)
+		for line := range strings.SplitSeq(stripSide(content), "\n") {
+			matched := astMatchRange.FindStringSubmatch(line)
+			if matched == nil || !code.allowed[side][filePath] {
+				continue
+			}
+			start, _ := strconv.Atoi(matched[1])
+			end, _ := strconv.Atoi(matched[2])
+			observation.Locations = append(observation.Locations, Location{Side: side, Revision: observation.Revision, Path: filePath, StartLine: start, EndLine: end})
+		}
 	}
 	if name == "file_read" || name == "code_search" {
 		filePath, _ := args["file_path"].(string)

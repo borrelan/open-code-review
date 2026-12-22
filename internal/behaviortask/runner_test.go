@@ -19,6 +19,7 @@ import (
 	"github.com/alibaba/open-code-review/internal/llm"
 	"github.com/alibaba/open-code-review/internal/model"
 	"github.com/alibaba/open-code-review/internal/session"
+	"github.com/alibaba/open-code-review/internal/tool"
 )
 
 type fakeClient func(context.Context, llm.ChatRequest) (*llm.ChatResponse, error)
@@ -128,7 +129,11 @@ func TestRunnerSubmissionRepairAndArtifacts(test *testing.T) {
 	var requestKey string
 	client := fakeClient(func(ctx context.Context, request llm.ChatRequest) (*llm.ChatResponse, error) {
 		requests++
-		if len(request.Tools) != 6 {
+		expectedTools := 6
+		if tool.ASTSearchAvailable(input.RepoDir) {
+			expectedTools++
+		}
+		if len(request.Tools) != expectedTools {
 			test.Fatal("wrong tool set")
 		}
 		if requests == 1 {

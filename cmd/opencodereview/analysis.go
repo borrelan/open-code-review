@@ -57,6 +57,25 @@ func analysisInputForReview(cc *commonContext, opts reviewOptions, runtime *llmR
 	if opts.background != "" {
 		input.Contexts = []behaviortask.Context{{ID: "background", Kind: "background", Source: "review background input", CollectedAt: time.Now().UTC().Format(time.RFC3339), Content: opts.background}}
 	}
+	if bundle := opts.evidenceBundle(); bundle != nil {
+		paths := make([]string, 0)
+		var excludes []string
+		if cc.FileFilter != nil {
+			excludes = cc.FileFilter.Exclude
+		}
+		for _, check := range bundle.Checks {
+			for _, finding := range check.Findings {
+				if behaviortask.IsAuthorizedSourcePath(finding.Path, excludes) {
+					paths = append(paths, finding.Path)
+				}
+			}
+		}
+		input.Contexts = append(input.Contexts, behaviortask.Context{
+			ID: "local-analyzer-evidence", Kind: "background", Source: "local analyzer bundle " + bundle.Digest(),
+			Revision: resolution.ResolvedHead, CollectedAt: time.Now().UTC().Format(time.RFC3339),
+			Content: bundle.Context(paths, 12*1024),
+		})
+	}
 	return analysisRequest{
 		input: input, endpoint: runtime.Endpoint, rawHolder: runtime.RawHolder, maxTokens: cc.Template.MaxTokens,
 		model: runtime.Model, provider: runtime.Provider, language: runtime.RuntimeConfig.Language,

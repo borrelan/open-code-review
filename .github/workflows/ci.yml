@@ -127,6 +127,31 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  ast-search:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      OCR_REQUIRE_AST_GREP: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.26.12'
+          cache: true
+
+      - name: Install qualified AST search binary
+        run: |
+          npm install --prefix "$RUNNER_TEMP/ocr-ast-grep" --no-audit --no-fund @ast-grep/cli@0.39.5
+          echo "$RUNNER_TEMP/ocr-ast-grep/node_modules/.bin" >> "$GITHUB_PATH"
+
+      - name: Verify native AST search
+        run: |
+          ast-grep --version
+          make test PACKAGES='./internal/tool ./internal/behaviortask'
+
   publish-coverage:
     if: github.event_name == 'push' && github.repository == 'alibaba/open-code-review'
     needs: test

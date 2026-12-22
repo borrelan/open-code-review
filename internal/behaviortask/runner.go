@@ -113,6 +113,9 @@ func NewRunner(ctx context.Context, deps Deps, input Input) (*Runner, error) {
 	if err != nil {
 		return nil, err
 	}
+	if !tool.ASTSearchAvailable(input.RepoDir) {
+		definitions = slices.DeleteFunc(definitions, func(definition llm.ToolDef) bool { return definition.Function.Name == "ast_search" })
+	}
 	runner := &Runner{code: code, deps: deps, contexts: slices.Clone(input.Contexts), schemas: map[string]*jsonschema.Resolved{}, submissionStatus: "not_submitted"}
 	toolJSON, err := json.Marshal(definitions)
 	if err != nil {

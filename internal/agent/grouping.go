@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/alibaba/open-code-review/internal/config/template"
+	"github.com/alibaba/open-code-review/internal/evidence"
 	"github.com/alibaba/open-code-review/internal/llm"
 	"github.com/alibaba/open-code-review/internal/model"
 	"github.com/alibaba/open-code-review/internal/session"
@@ -86,10 +87,11 @@ type groupDiffsResult struct {
 // When non-nil, callGroupingLLM writes an LLM request/response record into the
 // session history so the grouping call is visible in retry reports and viewers.
 type groupingSessionOpts struct {
-	promptFits func([]model.Diff) bool
-	session    *session.SessionHistory
-	provider   string
-	model      string
+	localEvidence *evidence.Bundle
+	promptFits    func([]model.Diff) bool
+	session       *session.SessionHistory
+	provider      string
+	model         string
 }
 
 func groupDiffs(ctx context.Context, diffs []model.Diff, client llm.LLMClient, modelName string, tpl template.Template, tokenLimit int, sessOpts *groupingSessionOpts) groupDiffsResult {
@@ -177,6 +179,15 @@ func callGroupingLLM(ctx context.Context, diffs []model.Diff, client llm.LLMClie
 	messages := groupingMessages(diffs, tpl, tokenLimit, hints)
 	if messages == nil {
 		return nil, nil, fmt.Errorf("grouping prompt has no user file list")
+	}
+	if sessOpts != nil && sessOpts.localEvidence != nil {
+		messageLimit := tokenLimit
+		if tokenLimit > 0 {
+			messageLimit -= groupingPromptTokens(messages) - countMessagesTokens(messages)
+		}
+		if tokenLimit <= 0 || messageLimit > 0 {
+			messages = fitLocalEvidence(messages, diffs, sessOpts.localEvidence, messageLimit)
+		}
 	}
 	if tokenLimit > 0 && groupingPromptTokens(messages) > tokenLimit {
 		return nil, nil, fmt.Errorf("grouping request exceeds prompt budget")

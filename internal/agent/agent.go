@@ -25,6 +25,7 @@ import (
 	"github.com/alibaba/open-code-review/internal/config/rules"
 	"github.com/alibaba/open-code-review/internal/config/template"
 	"github.com/alibaba/open-code-review/internal/diff"
+	"github.com/alibaba/open-code-review/internal/evidence"
 	"github.com/alibaba/open-code-review/internal/gitcmd"
 	"github.com/alibaba/open-code-review/internal/llm"
 	"github.com/alibaba/open-code-review/internal/llmloop"
@@ -115,7 +116,8 @@ type Args struct {
 
 	// Background is an optional requirement/business context string
 	// injected into plan and main_task prompts via {{requirement_background}}.
-	Background string
+	Background    string
+	LocalEvidence *evidence.Bundle
 
 	// Model is the resolved model name used by every LLM request this run
 	// makes. The template carries no per-phase model override, so plan,
@@ -701,7 +703,8 @@ func (a *Agent) dispatchSubtasks(ctx context.Context) ([]model.LlmComment, error
 	groupResult := groupDiffs(ctx, nonDeleted, a.args.LLMClient, a.args.Model,
 		a.args.Template, llmloop.PromptTokenLimit(a.args.Template.MaxTokens),
 		&groupingSessionOpts{session: a.session, provider: a.args.Provider, model: a.args.Model,
-			promptFits: func(files []model.Diff) bool { return ctx.Err() != nil || a.groupPromptFits(files) },
+			localEvidence: a.args.LocalEvidence,
+			promptFits:    func(files []model.Diff) bool { return ctx.Err() != nil || a.groupPromptFits(files) },
 		})
 	groups := groupResult.groups
 	a.fileGroups = groups
@@ -1129,6 +1132,9 @@ func (a *Agent) ruleConfigSHA256() string {
 			fields = append(fields, "exclude", exc)
 		}
 	}
+	if a.args.LocalEvidence != nil {
+		fields = append(fields, "local_evidence", a.args.LocalEvidence.Digest())
+	}
 	return hashFields(fields...)
 }
 
@@ -1409,7 +1415,7 @@ func resumedFromSession(resume *session.ResumeState) string {
 // buildMainTaskMessages renders the MAIN_TASK messages for one review round.
 // planResult is "" for round 2+ (stripped via stripEmptyPlanBlock).
 // confirmed is "" on round 1 (stripped via stripEmptyConfirmedBlock).
-func (a *Agent) buildMainTaskMessages(rule, changeFiles, diffs, planResult, confirmed string) []llm.Message {
+func (a *Agent) buildMainTaskMessages(files []model.Diff, rule, changeFiles, diffs, planResult, confirmed string) []llm.Message {
 	rawMsgs := a.args.Template.MainTask.Messages
 	replacer := strings.NewReplacer(
 		"{{current_system_date_time}}", a.currentDate,
@@ -1431,7 +1437,7 @@ func (a *Agent) buildMainTaskMessages(rule, changeFiles, diffs, planResult, conf
 		}
 		messages = append(messages, llm.NewTextMessage(m.Role, replacer.Replace(content)))
 	}
-	return messages
+	return a.appendLocalEvidence(messages, files)
 }
 
 // Re-render after every split: both the merged rules and the other-file list
@@ -1447,13 +1453,13 @@ func (a *Agent) groupPromptFits(files []model.Diff) (fits bool) {
 	others := a.buildChangeFilesExceptGroup(files)
 	rule := a.resolveGroupSystemRule(files)
 	limit := llmloop.PromptTokenLimit(a.args.Template.MaxTokens)
-	if llmloop.CountMessagesTokens(a.buildMainTaskMessages(rule, others, diffs, "", "")) > limit {
+	if llmloop.CountMessagesTokens(a.buildMainTaskMessages(files, rule, others, diffs, "", "")) > limit {
 		return false
 	}
 	pt := a.args.Template.PlanTask
 	total, largest := diffsChurn(files)
 	return pt == nil || len(pt.Messages) == 0 || !a.args.Template.PlanRequired(len(files), total, largest) ||
-		llmloop.CountMessagesTokens(a.buildGroupPlanMessages(diffs, others, rule)) <= limit
+		llmloop.CountMessagesTokens(a.buildGroupPlanMessages(files, diffs, others, rule)) <= limit
 }
 
 // checkPromptBudget validates that the rendered messages fit within the token
@@ -1597,15 +1603,18 @@ func (a *Agent) executeGroupSubtask(ctx context.Context, g FileGroup) (bool, *su
 		}
 
 		confirmedText := buildConfirmedCommentsBlock(confirmed)
-		messages := a.buildMainTaskMessages(rule, changeFilesExcludingGroup, concatenatedDiffs, roundPlan, confirmedText)
+		messages := a.buildMainTaskMessages(g.Diffs, rule, changeFilesExcludingGroup, concatenatedDiffs, roundPlan, confirmedText)
 
 		// The generated plan can be larger than the remaining context. Preserve
 		// the complete diff rather than dropping an otherwise reviewable group.
 		tokens := llmloop.CountMessagesTokens(messages)
 		if roundPlan != "" && tokens > llmloop.PromptTokenLimit(a.args.Template.MaxTokens) {
-			messages = a.buildMainTaskMessages(rule, changeFilesExcludingGroup, concatenatedDiffs, "", confirmedText)
+			messages = a.buildMainTaskMessages(g.Diffs, rule, changeFilesExcludingGroup, concatenatedDiffs, "", confirmedText)
 			tokens = llmloop.CountMessagesTokens(messages)
 			a.recordWarning("plan_omitted", groupKey, "plan guidance exceeded the prompt budget; continuing without it")
+		}
+		if round == 1 && a.args.LocalEvidence != nil && len(messages) == len(a.args.Template.MainTask.Messages) {
+			a.recordWarning("local_evidence_omitted", groupKey, "analyzer context could not fit; preserving the complete selected diff")
 		}
 		if stop := a.checkPromptBudget(ctx, tokens, groupKey, round); stop != nil {
 			if round == 1 {
@@ -1871,7 +1880,7 @@ func (a *Agent) resolveGroupSystemRule(diffs []model.Diff) string {
 	return sb.String()
 }
 
-func (a *Agent) buildGroupPlanMessages(concatenatedDiffs, changeFiles, rule string) []llm.Message {
+func (a *Agent) buildGroupPlanMessages(files []model.Diff, concatenatedDiffs, changeFiles, rule string) []llm.Message {
 	pt := a.args.Template.PlanTask
 	replacer := strings.NewReplacer(
 		"{{current_system_date_time}}", a.currentDate,
@@ -1885,7 +1894,7 @@ func (a *Agent) buildGroupPlanMessages(concatenatedDiffs, changeFiles, rule stri
 	for _, m := range pt.Messages {
 		messages = append(messages, llm.NewTextMessage(m.Role, replacer.Replace(m.Content)))
 	}
-	return messages
+	return a.appendLocalEvidence(messages, files)
 }
 
 // executeGroupPlanPhase runs the plan phase for a file group.
@@ -1894,7 +1903,7 @@ func (a *Agent) executeGroupPlanPhase(ctx context.Context, g FileGroup, concaten
 	defer span.End()
 	telemetry.SetAttr(span, "group.label", g.Label)
 
-	messages := a.buildGroupPlanMessages(concatenatedDiffs, changeFiles, rule)
+	messages := a.buildGroupPlanMessages(g.Diffs, concatenatedDiffs, changeFiles, rule)
 	if limit := llmloop.PromptTokenLimit(a.args.Template.MaxTokens); limit > 0 && llmloop.CountMessagesTokens(messages) > limit {
 		return "", errors.New("plan prompt exceeded the configured token budget")
 	}

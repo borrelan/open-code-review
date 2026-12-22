@@ -35,11 +35,9 @@ func TestReviewExecutionEquivalence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defaults, err := template.LoadDefault()
-	if err != nil {
-		t.Fatal(err)
-	}
-	definitions, err := toolsconfig.Resolve(entries, defaults.MainTask.Tools)
+	// These historical fixtures freeze execution with the tools available before
+	// extraction; current template bindings have their own admission tests.
+	definitions, err := toolsconfig.Resolve(entries, []string{"task_done", "code_comment", "code_search", "file_read", "file_read_diff", "file_find"})
 	if err != nil {
 		t.Fatal(err)
 	}
