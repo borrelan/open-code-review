@@ -224,25 +224,34 @@ func validateContexts(contexts []Context) error {
 	return nil
 }
 
+// Keep short changes inline. Large additions can be almost the whole
+// original observation, which remains available by ID even after compaction.
+const inlineObservationBytes = 1024
+
 func (item Observation) receipt(content string) string {
 	var changes strings.Builder
 	if item.ToolName == "file_read_diff" && strings.Contains(content, "@@ ") {
 		gap := false
 		for line := range strings.SplitAfterSeq(content, "\n") {
 			if strings.HasPrefix(line, " ") {
-				if !gap {
-					changes.WriteString("...\n")
+				if gap {
+					continue
 				}
 				gap = true
-				continue
+				line = "...\n"
+			} else {
+				gap = false
 			}
-			gap = false
+			if changes.Len()+len(line) > inlineObservationBytes {
+				changes.Reset()
+				break
+			}
 			changes.WriteString(line)
 		}
 	}
 	replay := map[string]any{"kind": "observation", "id": item.ID, "max_bytes": 65536}
 
-	receipt, err := json.Marshal(struct {
+	summary := struct {
 		ID        string         `json:"observation_id"`
 		Tool      string         `json:"tool_name"`
 		Side      string         `json:"side,omitempty"`
@@ -253,8 +262,14 @@ func (item Observation) receipt(content string) string {
 		Changes   string         `json:"diff_without_context,omitempty"`
 		Read      string         `json:"read_with"`
 		Replay    map[string]any `json:"replay_arguments"`
-	}{item.ID, item.ToolName, item.Side, item.Revision, item.ContentHash, item.Truncated, true, changes.String(), "context_read only if omitted context matters; follow cursor for subsequent pages", replay})
-	if err != nil {
+	}{item.ID, item.ToolName, item.Side, item.Revision, item.ContentHash, item.Truncated, true, changes.String(), "context_read only if omitted context matters; follow cursor for subsequent pages", replay}
+	receipt, err := json.Marshal(summary)
+	// Escaping and metadata count against the same allowance as the diff.
+	if len(receipt) > inlineObservationBytes && summary.Changes != "" {
+		summary.Changes = ""
+		receipt, err = json.Marshal(summary)
+	}
+	if err != nil || len(receipt) > inlineObservationBytes {
 		return ""
 	}
 	return string(receipt)

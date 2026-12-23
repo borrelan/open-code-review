@@ -115,3 +115,33 @@ func TestDiffReceiptPreservesChangesAndGaps(t *testing.T) {
 		t.Fatalf("bad receipt: %+v", receipt)
 	}
 }
+
+func TestDiffReceiptWireSizeAndReplay(t *testing.T) {
+	for name, body := range map[string]string{
+		"large addition": strings.Repeat("diff-body", 6000),
+		"multiple pages": strings.Repeat("\u754c", 48000),
+		"escaped":        strings.Repeat("<>&", 300),
+		"many hunks":     strings.Repeat("small\n@@ -1 +1 @@\n+", 750),
+	} {
+		t.Run(name, func(t *testing.T) {
+			store, err := newObservationStore(t.TempDir(), "pinned")
+			if err != nil {
+				t.Fatal(err)
+			}
+			body = "@@ -0,0 +1 @@\n+" + body
+			runner := Runner{store: store}
+			outcome, err := runner.recordObservation(Observation{ToolName: "file_read_diff", ReturnedContent: body})
+			if err != nil {
+				t.Fatal(err)
+			}
+			encoded := outcome.Receipt
+			if strings.Contains(encoded, "diff_without_context") || len(encoded) > 1024 {
+				t.Fatalf("oversized or partial excerpt: %d bytes", len(encoded))
+			}
+			pages := checkObservationReplay(t, &runner, outcome.Content, encoded)
+			if name == "multiple pages" && pages < 3 {
+				t.Fatalf("only %d pages", pages)
+			}
+		})
+	}
+}

@@ -10,6 +10,7 @@ import (
 
 	"github.com/alibaba/open-code-review/internal/llm"
 	"github.com/alibaba/open-code-review/internal/llmloop"
+	"github.com/alibaba/open-code-review/internal/tool"
 )
 
 func assessmentDeps(client llm.LLMClient) Deps {
@@ -129,5 +130,39 @@ func TestGroupAssessmentsSchemaCopyAndInvocationIsolation(t *testing.T) {
 	}
 	if runner.TotalInputTokens() != 40 {
 		t.Fatalf("runner counters changed: %d", runner.TotalInputTokens())
+	}
+}
+
+func TestScopedFinalCommentRequiresSeparateCompletion(t *testing.T) {
+	for _, tc := range []struct {
+		name, done string
+		want       bool
+	}{
+		{"comment only", "", false},
+		{"missing assessment", `{"state":"DONE"}`, false},
+		{"assessed", `{"state":"DONE","assessments":[{"path":"main.go","assessment":"Checked the assignment and submitted the finding."}]}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			response := graceRoundCommentResponse()
+			if tc.done != "" {
+				response.Choices[0].Message.ToolCalls = append(response.ToolCalls(), taskDoneResponseWithArguments(tc.done).ToolCalls()...)
+			}
+			client := &fakeClient{responses: []*llm.ChatResponse{response}}
+			deps := assessmentDeps(client)
+			deps.Template.MaxToolRequestTimes = 0
+			deps.MainToolDefs = append(deps.MainToolDefs, llm.ToolDef{Type: "function", Function: llm.FunctionDef{Name: "code_comment"}})
+			deps.Tools.Register(&tool.CodeCommentProvider{Collector: deps.CommentCollector})
+			deps.Tools.Freeze()
+			runner := NewRunner(deps)
+			completed, stop, err := runner.RunMainTaskWithReads(t.Context(), nil, "main.go", nil, "main.go")
+			if err != nil || completed != tc.want || stop != llmloop.StopMaxRounds || client.calls != 1 || len(deps.CommentCollector.Comments()) != 1 {
+				t.Fatalf("completion=%v stop=%v err=%v calls=%d", completed, stop, err, client.calls)
+			}
+			messages := client.requests[0].Messages
+			prompt := messages[len(messages)-1].ExtractText()
+			if !strings.Contains(prompt, "task_done in the same response") || !strings.Contains(prompt, "assessments") || !strings.Contains(prompt, "FAILED") {
+				t.Fatal(prompt)
+			}
+		})
 	}
 }

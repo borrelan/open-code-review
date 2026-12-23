@@ -522,6 +522,10 @@ func (runner *Runner) dispatch(ctx context.Context, name, raw string) (llmloop.T
 		data, marshalErr := json.Marshal(observation)
 		return llmloop.ToolOutcome{Content: string(data)}, marshalErr
 	}
+	return runner.recordObservation(observation)
+}
+
+func (runner *Runner) recordObservation(observation Observation) (llmloop.ToolOutcome, error) {
 	content, persistErr := runner.store.append(observation)
 	if persistErr != nil {
 		return llmloop.ToolOutcome{Action: llmloop.Fail}, fmt.Errorf("persist observation: %w", persistErr)
@@ -530,7 +534,7 @@ func (runner *Runner) dispatch(ctx context.Context, name, raw string) (llmloop.T
 		runner.loop.RecordWarning("observation_error", runner.store.items[len(runner.store.items)-1].ID, observation.ErrorClass)
 	}
 	outcome := llmloop.ToolOutcome{Content: content}
-	if len(content) > 1024 && observation.ErrorClass == "" && name != "context_read" {
+	if len(content) > inlineObservationBytes && observation.ErrorClass == "" && observation.ToolName != "context_read" {
 		outcome.Receipt = runner.store.items[len(runner.store.items)-1].receipt(observation.ReturnedContent)
 	}
 	return outcome, nil

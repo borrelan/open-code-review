@@ -72,6 +72,16 @@ type Runner struct {
 func NewRunner(deps Deps) *Runner {
 	defs, assessmentsEnabled := assessmentToolDefs(deps.MainToolDefs)
 	deps.MainToolDefs = defs
+	finalInstructions := "Your review budget is exhausted. This is your FINAL round. You may ONLY:\n" +
+		"- Call code_comment to submit any findings you have identified but not yet reported.\n" +
+		"- Call task_done if you have nothing more to report.\n" +
+		"No other tools are available. Do not attempt further analysis."
+	if assessmentsEnabled {
+		finalInstructions = "FINAL round. Submit any outstanding verified findings with code_comment if available. " +
+			"Always finish with task_done in the same response, even when reporting findings. " +
+			"Use DONE only after reviewing every selected path, with one specific entry per path in assessments. " +
+			"Use FAILED if coverage is incomplete. Do not investigate further."
+	}
 	runner := &Runner{deps: deps, assessmentsEnabled: assessmentsEnabled}
 	messages := make([]llmloop.MessageTemplate, 0, len(deps.Template.MemoryCompressionTask.Messages))
 	for _, message := range deps.Template.MemoryCompressionTask.Messages {
@@ -108,12 +118,8 @@ func NewRunner(deps Deps) *Runner {
 			SummaryTemplate: "\n\n<previous_review_summary>\n{{summary}}\n</previous_review_summary>",
 		},
 		Grace: llmloop.GracePolicy{
-			Tools: graceRoundToolDefs(deps.MainToolDefs),
-			Messages: []llm.Message{llm.NewTextMessage("user",
-				"Your review budget is exhausted. This is your FINAL round. You may ONLY:\n"+
-					"- Call code_comment to submit any findings you have identified but not yet reported.\n"+
-					"- Call task_done if you have nothing more to report.\n"+
-					"No other tools are available. Do not attempt further analysis.")},
+			Tools:    graceRoundToolDefs(deps.MainToolDefs),
+			Messages: []llm.Message{llm.NewTextMessage("user", finalInstructions)},
 		},
 	})
 	return runner
