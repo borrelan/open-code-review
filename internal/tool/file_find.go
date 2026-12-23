@@ -31,6 +31,10 @@ func NewFileFind(fr *FileReader) *FileFindProvider { return &FileFindProvider{Fi
 func (p *FileFindProvider) Tool() Tool { return FileFind }
 
 func (p *FileFindProvider) Execute(ctx context.Context, args map[string]any) (string, error) {
+	return legacyReadResult(p.executeRead(ctx, args))
+}
+
+func (p *FileFindProvider) executeRead(ctx context.Context, args map[string]any) (string, error) {
 	return p.Access.execute(ctx, args, p.FileReader, func(reader *FileReader) (string, error) {
 		selected := *p
 		selected.FileReader = reader
@@ -41,7 +45,7 @@ func (p *FileFindProvider) Execute(ctx context.Context, args map[string]any) (st
 func (p *FileFindProvider) execute(ctx context.Context, args map[string]any) (string, error) {
 	queryName, _ := args["query_name"].(string)
 	if strings.TrimSpace(queryName) == "" {
-		return "// The file was not found", nil
+		return invalidRead("// The file was not found")
 	}
 
 	caseSensitive, _ := args["case_sensitive"].(bool)

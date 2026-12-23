@@ -26,6 +26,11 @@ const (
 	tokenWarningThreshold = 0.80 // immediate sync compression
 )
 
+// SoftTokenLimit is the onset of background compression for one conversation.
+func SoftTokenLimit(maxTokens int) int {
+	return int(float64(maxTokens) * tokenSoftThreshold)
+}
+
 // PromptTokenLimit returns tokenWarningThreshold (80%) of maxTokens. It is
 // shared by the agent and scan pre-flight gates, their large-input filters, and
 // partitionMessages so the threshold has a single definition. Non-positive
@@ -52,8 +57,9 @@ type compressionJob struct {
 // Keep compressionState per conversation: subtasks share a Runner but must
 // never apply or cancel each other's compression jobs.
 type compressionState struct {
-	mu         sync.Mutex
-	pendingJob *compressionJob
+	prefixCached bool // Only the foreground loop reads and updates provider feedback.
+	mu           sync.Mutex
+	pendingJob   *compressionJob
 }
 
 // messageTokens counts visible text plus the Native replay payload and

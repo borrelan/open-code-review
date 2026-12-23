@@ -15,6 +15,7 @@ import (
 	"github.com/alibaba/open-code-review/internal/llm"
 	"github.com/alibaba/open-code-review/internal/model"
 	"github.com/alibaba/open-code-review/internal/session"
+	"github.com/alibaba/open-code-review/internal/session/sessiontest"
 	"github.com/alibaba/open-code-review/internal/tool"
 )
 
@@ -139,11 +140,11 @@ func TestRunMainTask_MainTaskIdentity(t *testing.T) {
 
 			// The report joins on these fields, so they must match the records
 			// the session actually wrote, not just each other.
-			fs := deps.Session.GetOrCreateFileSession("main.go")
-			if n := len(fs.TaskRecords[session.MainTask]); n != 2 {
+			records := sessiontest.Records(t, deps.Session, "main.go")
+			if n := len(records[session.MainTask]); n != 2 {
 				t.Fatalf("session holds %d main_task records, want 2", n)
 			}
-			for i, rec := range fs.TaskRecords[session.MainTask] {
+			for i, rec := range records[session.MainTask] {
 				if reqs[i].meta.RequestNo != rec.RequestNo {
 					t.Errorf("request %d: meta RequestNo = %d, record = %d", i, reqs[i].meta.RequestNo, rec.RequestNo)
 				}
@@ -161,7 +162,7 @@ func TestRunMainTask_GraceRoundIsAMainTaskRound(t *testing.T) {
 	cases := []struct {
 		name   string
 		client *metaCaptureClient
-		want   func(t *testing.T, grace *session.TaskRecord)
+		want   func(t *testing.T, grace *sessiontest.TaskRecord)
 	}{
 		{
 			name: "response recorded",
@@ -172,7 +173,7 @@ func TestRunMainTask_GraceRoundIsAMainTaskRound(t *testing.T) {
 				time.Sleep(graceDelay)
 				return emptyResponse()
 			}},
-			want: func(t *testing.T, grace *session.TaskRecord) {
+			want: func(t *testing.T, grace *sessiontest.TaskRecord) {
 				if grace.Response == nil {
 					t.Error("grace round response was not recorded")
 				}
@@ -187,7 +188,7 @@ func TestRunMainTask_GraceRoundIsAMainTaskRound(t *testing.T) {
 				time.Sleep(graceDelay)
 				return nil, errors.New("grace request failed")
 			}},
-			want: func(t *testing.T, grace *session.TaskRecord) {
+			want: func(t *testing.T, grace *sessiontest.TaskRecord) {
 				if !strings.Contains(grace.Error, "grace request failed") {
 					t.Errorf("grace round error = %q, want the request error", grace.Error)
 				}
@@ -230,7 +231,7 @@ func TestRunMainTask_GraceRoundIsAMainTaskRound(t *testing.T) {
 				RequestNo: 2,
 			})
 
-			recs := deps.Session.GetOrCreateFileSession("main.go").TaskRecords[session.MainTask]
+			recs := sessiontest.Records(t, deps.Session, "main.go")[session.MainTask]
 			if len(recs) != 2 {
 				t.Fatalf("session holds %d main_task records, want 2", len(recs))
 			}
@@ -327,7 +328,7 @@ func TestReLocation_Identity(t *testing.T) {
 		TaskType:  string(session.ReLocationTask),
 		RequestNo: 1,
 	})
-	if n := len(sess.GetOrCreateFileSession("other.go").TaskRecords[session.ReLocationTask]); n != 1 {
+	if n := len(sessiontest.Records(t, sess, "other.go")[session.ReLocationTask]); n != 1 {
 		t.Errorf("other.go holds %d re-location records, want 1", n)
 	}
 }
@@ -372,7 +373,7 @@ func TestReLocation_NoRequestWithoutTemplate(t *testing.T) {
 	if reqs := client.requests(); len(reqs) != 0 {
 		t.Fatalf("got %d requests, want 0", len(reqs))
 	}
-	if n := len(sess.GetOrCreateFileSession("other.go").TaskRecords[session.ReLocationTask]); n != 0 {
+	if n := len(sessiontest.Records(t, sess, "other.go")[session.ReLocationTask]); n != 0 {
 		t.Errorf("other.go holds %d re-location records, want 0", n)
 	}
 }

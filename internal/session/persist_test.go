@@ -6,6 +6,7 @@ package session
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -15,10 +16,80 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alibaba/open-code-review/internal/llm"
 	"github.com/alibaba/open-code-review/internal/model"
 )
 
 func init() { UseTestSessions() }
+
+func TestFinalizePreservesEarlierMarshalFailure(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	history := New(t.TempDir(), "main", "synthetic", SessionOptions{})
+	fs := history.GetOrCreateFileSession("a.go")
+	fs.AppendTaskRecord(MainTask, []llm.Message{{Role: "user", Content: make(chan int)}}).SetError(errors.New("request failed"), time.Second)
+	fs.AppendTaskRecord(MainTask, []llm.Message{llm.NewTextMessage("user", "later valid request")}).SetError(errors.New("later failure"), time.Second)
+	first := history.Finalize()
+	if first == nil || !strings.Contains(first.Error(), "marshal llm_request") {
+		t.Fatalf("Finalize lost earlier marshal failure: %v", first)
+	}
+	if again := history.Finalize(); again != first {
+		t.Fatalf("Finalize changed cached failure: first=%v again=%v", first, again)
+	}
+	if history.persist.lockFile != nil {
+		t.Fatal("liveness lock not released after persistence failure")
+	}
+	if _, err := history.persist.file.WriteString("must be closed"); err == nil {
+		t.Fatal("session file left open")
+	}
+	records := readJSONLRecords(t, sessionJSONLPath(t, history.RepoDir, history.SessionID))
+	var later, terminal int
+	for _, record := range records {
+		if record["type"] == "llm_request" {
+			later++
+		}
+		if record["type"] == "session_end" {
+			terminal++
+		}
+	}
+	if later != 1 || terminal != 1 {
+		t.Fatalf("best-effort records lost or finalization repeated: requests=%d terminal=%d", later, terminal)
+	}
+}
+
+type failedJournalSink struct{ err error }
+
+func (sink failedJournalSink) Write([]byte) (int, error) { return 0, sink.err }
+
+func TestFinalizePreservesEarlierWriteAndFlushFailures(t *testing.T) {
+	for _, stage := range []string{"write", "start", "checkpoint", "lineage", "cleanup"} {
+		t.Run(stage, func(t *testing.T) {
+			setTestHome(t, t.TempDir())
+			history := New(t.TempDir(), "main", "synthetic", SessionOptions{})
+			failure := errors.New("injected " + stage + " failure")
+			writer := history.persist
+			writer.writer = bufio.NewWriter(failedJournalSink{failure})
+			switch stage {
+			case "write":
+				writer.WriteLLMRequest("a.go", MainTask, 1, strings.Repeat("x", 8192))
+			case "start":
+				writer.WriteSessionStart(time.Now())
+			case "checkpoint":
+				writer.WriteReviewItemDone("a.go", "", "a.go", "fingerprint", nil)
+			case "lineage":
+				writer.WriteResumeLineage(&ResumeLineage{Type: "resume_lineage"})
+			case "cleanup":
+				writer.WriteLLMError("a.go", MainTask, 1, "error", time.Second)
+				writer.flushAndClose()
+			}
+			// Reset removes bufio's own sticky error. The journal owner must still
+			// remember its first failure, including a subsequent close failure.
+			writer.writer.Reset(io.Discard)
+			if err := history.Finalize(); !errors.Is(err, failure) {
+				t.Fatalf("earlier %s error lost: %v", stage, err)
+			}
+		})
+	}
+}
 
 func TestWriterLocksBeforePublishingSession(t *testing.T) {
 	setTestHome(t, t.TempDir())

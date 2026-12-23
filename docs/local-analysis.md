@@ -194,6 +194,16 @@ The full selected diff remains part of model review.
 Evidence fits within the remaining prompt capacity. When no evidence context can
 fit, OCR keeps the complete diff and reports a `local_evidence_omitted` warning.
 
+With evidence enabled, the reviewer identifies the open question behind each
+read and explicitly chooses literal or regex search. For scattered edits in
+small files, Main can also receive the complete selected file from the pinned
+head. Analysis can cite a preloaded observation of the authorized diffs when
+the complete observation fits. Larger comparisons retain the existing tools.
+
+To finish a group, Main returns one assessment for each selected path. OCR
+checks path coverage, not the accuracy of the model's judgment. A provisional
+comment from an unfinished group cannot mark the file complete for resume.
+
 ## Structural follow-up searches
 
 Install the optional `ast-grep` binary on the OCR worker to enable `ast_search`.
@@ -226,3 +236,20 @@ Compare precision, missed defects, accepted findings, model/tool round trips,
 tokens and elapsed time on the same pinned changes. Dependency declarations,
 rule counts and successful tool execution alone do not demonstrate review quality
 or lower inference cost.
+
+## Paired static locale maps
+
+In the pinned analysis image, from a read-only source export, run
+`NODE_PATH=/usr/local/lib/node_modules node /opt/ocr/locale-facts.cjs en.ts fr.ts`
+with two explicit source-relative paths. For files with multiple exported
+maps, append the two exact export names in left/right order. Only those
+maps are compared. The parser skips type-only imports and unwraps
+TypeScript satisfies expressions without evaluating them. Use the same offline resource limits
+as other checks. TypeScript parses the files without loading project modules.
+The JSON report binds each input hash and identifies duplicate keys, key
+differences and simple named placeholder counts. Use only pairs with
+`complete: true` for parity. Inspect `omitted` before treating the list as
+exhaustive. A placeholder count difference can reflect pluralization. Check
+the original text and the base revision before recommending a correction.
+This is an operator-selected check. Import summaries using the contracts
+category and retain the report separately for drill-down.

@@ -208,10 +208,13 @@ func TestBudgetsCancellationAndProviderFailure(test *testing.T) {
 					return nil, context.Canceled
 				}
 				if requests == 1 {
+					if request.ToolChoice != "" {
+						test.Fatal("investigation unexpectedly constrained")
+					}
 					return response("context_read", `{"kind":"background","id":"missing"}`), nil
 				}
-				if len(request.Tools) != 1 || request.Tools[0].Function.Name != "submit_analysis" {
-					test.Fatal("grace advertised investigation tools")
+				if len(request.Tools) != 1 || request.Tools[0].Function.Name != "submit_analysis" || request.ToolChoice != "required" {
+					test.Fatal("final request must require submission")
 				}
 				if mode == "round_error" || mode == "token_error" {
 					return nil, errors.New("final request failed")

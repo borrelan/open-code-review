@@ -11,6 +11,55 @@ import (
 	"github.com/alibaba/open-code-review/internal/config/toolsconfig"
 )
 
+func TestMainReviewEvidenceReuseAndCompletion(t *testing.T) {
+	review, err := LoadDefault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := review.MainTask.Messages[0].Content
+	for obligation, fragments := range map[string][]string{
+		"disposition before retrieval": {"provisional verdict", "concrete failure scenario", "shared invariant", "contradictory evidence"},
+		"question-driven lookup":       {"Each follow-up lookup must answer an unresolved question tied to the selected changes"},
+		"reuse supplied context":       {"reuse supplied diffs, evidence and prior observations"},
+		"justified repeat":             {"Repeat a lookup only when its inputs changed or its prior result was erroneous or truncated"},
+		"batch independent calls":      {"Batch independent lookups as multiple tool calls in one response"},
+		"cross-owner scope":            {"Scope cross-owner reads to a concrete dependency or consequence of the selected changes"},
+		"unavailable external context": {"If a relevant external owner or evidence is unavailable", "disclose the limit rather than repeat repository-wide discovery"},
+		"coverage before completion":   {"Once each selected file's complete supplied changes and all material change-related questions have been reviewed, call `task_done`", "Missing selected-file coverage must never be converted to completion"},
+		"valid zero findings":          {"zero findings is valid", "No finding/category quota or budget exhaustion is required"},
+	} {
+		for _, fragment := range fragments {
+			if !strings.Contains(text, fragment) {
+				t.Errorf("loaded Main lost %s: %q", obligation, fragment)
+			}
+		}
+	}
+	if !slices.Contains(review.MainTask.Tools, "task_done") {
+		t.Fatal("completion guidance requires the advertised task_done tool")
+	}
+}
+
+func TestEvidenceDecisionProtocol(t *testing.T) {
+	review, err := LoadDefault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	behavior, err := LoadBehaviorDefault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, task := range []LlmConversation{review.MainTask, behavior.MainTask} {
+		for _, required := range []string{"review_question", "one key at a time", "validator", "independent", "hypothetical"} {
+			if !strings.Contains(task.Messages[0].Content, required) {
+				t.Errorf("missing %q", required)
+			}
+		}
+	}
+	if !strings.Contains(review.MainTask.Messages[0].Content, "assessments") || !strings.Contains(behavior.MainTask.Messages[0].Content, "preloaded") {
+		t.Fatal("missing coverage or observation guidance")
+	}
+}
+
 func TestReviewEvidenceProtocolAcrossStages(t *testing.T) {
 	review, err := LoadDefault()
 	if err != nil {

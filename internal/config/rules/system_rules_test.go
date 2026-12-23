@@ -18,6 +18,19 @@ import (
 	"github.com/alibaba/open-code-review/internal/pathutil"
 )
 
+func TestConfigValuesReview(t *testing.T) {
+	r, err := LoadDefault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"config/app.json", "config/app.jsonc", "config/app.json5", "config/app.yml", "config/app.yaml"} {
+		text := r.Resolve(name)
+		if !strings.Contains(text, "behavior-changing values") || strings.Contains(text, "ignore the content") {
+			t.Errorf("%s excludes behavior from review: %q", name, text)
+		}
+	}
+}
+
 func TestExpandBraces_NoBraces(t *testing.T) {
 	got := expandBraces("*.java")
 	if len(got) != 1 || got[0] != "*.java" {

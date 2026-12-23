@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 alibaba/open-code-review Contributors
 
-FROM node:22-slim@sha256:e9f565d32859f0cbfb52125eafe8be39390f24dac302dc3cdf566e8ba3ab21ee
+FROM node:22-trixie-slim@sha256:45721e27b64d8e502e2f73c1662ecc4ec1e21da6c750402cbff7b508b4e42298
 COPY --from=ghcr.io/astral-sh/uv:0.9.13@sha256:f07d1bf7b1fb4b983eed2b31320e25a2a76625bdf83d5ff0208fe105d4d8d2f5 /uv /usr/local/bin/uv
 
 RUN apt-get update \
@@ -52,6 +52,7 @@ path.write_bytes(binary)
 path.chmod(0o755)
 PY
 
+COPY locale-facts.cjs /opt/ocr/locale-facts.cjs
 USER 65534:65534
 WORKDIR /workspace
 ENTRYPOINT []

@@ -5,6 +5,7 @@ package behaviortask
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/alibaba/open-code-review/internal/llm"
 	"github.com/alibaba/open-code-review/internal/session"
+	"github.com/alibaba/open-code-review/internal/session/sessiontest"
 )
 
 func TestCompressionKeepsObservationReplay(test *testing.T) {
@@ -60,8 +62,56 @@ func TestCompressionKeepsObservationReplay(test *testing.T) {
 	if err != nil || !result.Completed || compressions.Load() < 1 || len(result.ObservationIDs) != 1 {
 		test.Fatalf("compression run: %+v, %v; compressions=%d", result, err, compressions.Load())
 	}
-	records := runner.Session().GetOrCreateFileSession(result.Comparison.ID).TaskRecords
+	records := sessiontest.Read(test, filepath.Join(runner.deps.ArtifactDir, "trace.jsonl"), result.Comparison.ID)
 	if len(records[session.AnalysisTask]) != requests || len(records[session.MemoryCompressionTask]) != int(compressions.Load()) {
 		test.Errorf("trace task counts: analysis=%d, compression=%d", len(records[session.AnalysisTask]), len(records[session.MemoryCompressionTask]))
+	}
+}
+
+func TestOlderObservationReceipts(t *testing.T) {
+	store, err := newObservationStore(t.TempDir(), "pinned")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := strings.Repeat("FULL_EVIDENCE", 3500)
+	raw, err := store.append(Observation{ToolName: "file_read", ReturnedContent: body, Side: "old", Revision: "base"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := store.append(Observation{ToolName: "file_read_diff", ReturnedContent: body})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second == raw {
+		t.Fatal("distinct observation identities required")
+	}
+	for _, item := range store.items {
+		var receipt map[string]any
+		encoded := item.receipt(body)
+		if json.Unmarshal([]byte(encoded), &receipt) != nil || receipt["observation_id"] != item.ID || receipt["content_hash"] != contentHash(body) || receipt["omitted"] != true || strings.Contains(encoded, "FULL_EVIDENCE") {
+			t.Fatal("missing bounded receipt")
+		}
+	}
+	runner := Runner{store: store}
+	replay, err := runner.readContext(map[string]any{"kind": "observation", "id": "obs-000001", "max_bytes": float64(65536)})
+	if err != nil || replay.ReturnedContent != raw {
+		t.Fatal("exact recovery failed", err)
+	}
+}
+
+func TestDiffReceiptPreservesChangesAndGaps(t *testing.T) {
+	const body = "==== FILE: a ====\n@@ -1,4 +1,4 @@ function\n first\n-old\n+new\n unchanged\n another\n+next\n==== FILE: b ====\n@@ -0,0 +1 @@\n+other"
+	obs := Observation{ID: "obs-000002", ToolName: "file_read_diff", ContentHash: contentHash(body), Truncated: true}
+	var receipt struct {
+		Changes   string         `json:"diff_without_context"`
+		Read      map[string]any `json:"replay_arguments"`
+		Truncated bool           `json:"truncated"`
+	}
+	if err := json.Unmarshal([]byte(obs.receipt(body)), &receipt); err != nil {
+		t.Fatal(err)
+	}
+	want := strings.NewReplacer(" first\n", "...\n", " unchanged\n another\n", "...\n").Replace(body)
+	if receipt.Changes != want || !receipt.Truncated || receipt.Read["kind"] != "observation" || receipt.Read["id"] != obs.ID || receipt.Read["max_bytes"] != float64(65536) {
+		t.Fatalf("bad receipt: %+v", receipt)
 	}
 }

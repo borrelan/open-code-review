@@ -61,6 +61,10 @@ func NewFileRead(fr *FileReader) *FileReadProvider { return &FileReadProvider{Fi
 func (p *FileReadProvider) Tool() Tool { return FileRead }
 
 func (p *FileReadProvider) Execute(ctx context.Context, args map[string]any) (string, error) {
+	return legacyReadResult(p.executeRead(ctx, args))
+}
+
+func (p *FileReadProvider) executeRead(ctx context.Context, args map[string]any) (string, error) {
 	return p.Access.execute(ctx, args, p.FileReader, func(reader *FileReader) (string, error) {
 		selected := *p
 		selected.FileReader = reader
@@ -71,7 +75,7 @@ func (p *FileReadProvider) Execute(ctx context.Context, args map[string]any) (st
 func (p *FileReadProvider) execute(ctx context.Context, args map[string]any) (string, error) {
 	filePath, _ := args["file_path"].(string)
 	if filePath == "" {
-		return "Error: file_path is required", nil
+		return invalidRead("Error: file_path is required")
 	}
 
 	startLine, err := ParseFileReadLine("start_line", args["start_line"])

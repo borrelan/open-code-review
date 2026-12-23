@@ -14,6 +14,7 @@ import (
 
 	"github.com/alibaba/open-code-review/internal/llm"
 	"github.com/alibaba/open-code-review/internal/session"
+	"github.com/alibaba/open-code-review/internal/session/sessiontest"
 	"github.com/alibaba/open-code-review/internal/tool"
 )
 
@@ -258,7 +259,7 @@ func TestTaskModelErrors(t *testing.T) {
 			if result.Completed || !errors.Is(err, fixture.wantErr) || result.StopReason != fixture.stop {
 				t.Fatalf("Run = %+v, %v", result, err)
 			}
-			records := history.GetOrCreateFileSession("data").TaskRecords[session.MainTask]
+			records := sessiontest.Records(t, history, "data")[session.MainTask]
 			if records[len(records)-1].Error != requestErr.Error() {
 				t.Fatal("model failure was not recorded")
 			}

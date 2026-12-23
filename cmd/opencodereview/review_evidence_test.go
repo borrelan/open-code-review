@@ -55,6 +55,7 @@ func TestReviewConsumesEvidenceBeforeFirstModelRequest(t *testing.T) {
 	repo := evidenceReviewRepo(t)
 	path := createReviewEvidence(t, repo, "example.go")
 	server := newFakeLLM()
+	server.markers = map[string]string{"func Value()": "example.go"}
 	var requests atomic.Int32
 	startFakeLLM(t, http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		body, err := io.ReadAll(request.Body)
@@ -63,6 +64,9 @@ func TestReviewConsumesEvidenceBeforeFirstModelRequest(t *testing.T) {
 			return
 		}
 		if bytes.Contains(body, []byte(`"tools"`)) && requests.Add(1) == 1 {
+			if !bytes.Contains(body, []byte(`"assessments"`)) || !bytes.Contains(body, []byte(`"review_question"`)) {
+				t.Error("review request omitted assessment or investigation schema")
+			}
 			if !bytes.Contains(body, []byte("ANALYZER_EVIDENCE_SENTINEL")) || !bytes.Contains(body, []byte("existing-native-finding")) {
 				t.Error("first review request omitted imported analyzer evidence")
 			}
@@ -250,6 +254,7 @@ func TestAnalysisNeverReceivesProhibitedEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	server := newFakeLLM()
+	server.markers = map[string]string{"func Value()": "example.go"}
 	var analysisCalls atomic.Int32
 	startFakeLLM(t, http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		body, err := io.ReadAll(request.Body)

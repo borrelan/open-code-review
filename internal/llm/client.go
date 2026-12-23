@@ -95,10 +95,12 @@ type LLMClient interface {
 // or an array of content blocks (used by Claude for multi-part content).
 // ToolCallID is used by OpenAI-format APIs to identify which tool call this result responds to.
 type Message struct {
-	Role       string     `json:"role"`
-	Content    any        `json:"content"`                // string or []ContentBlock
-	ToolCallID string     `json:"tool_call_id,omitempty"` // OpenAI tool call identifier
-	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`   // assistant tool invocations
+	// ToolReceipt replaces an already-seen result only in long conversations.
+	ToolReceipt string     `json:"-"`
+	Role        string     `json:"role"`
+	Content     any        `json:"content"`                // string or []ContentBlock
+	ToolCallID  string     `json:"tool_call_id,omitempty"` // OpenAI tool call identifier
+	ToolCalls   []ToolCall `json:"tool_calls,omitempty"`   // assistant tool invocations
 	// Native is the opaque per-provider replay state for this assistant turn.
 	// Only the adapter that produced it (matched by type assertion) may reuse
 	// it; others fall back to Content/ToolCalls. json:"-" because Payload is

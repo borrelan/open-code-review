@@ -58,6 +58,11 @@ type section struct {
 	length int
 }
 
+type preparedObservation struct {
+	value Observation
+	data  []byte
+}
+
 func newObservationStore(directory, comparisonID string) (*observationStore, error) {
 	file := filepath.Join(directory, "observations.jsonl")
 	handle, err := os.OpenFile(file, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
@@ -75,14 +80,27 @@ func contentHash(content string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func (store *observationStore) append(observation Observation) (string, error) {
+func (store *observationStore) prepare(observation Observation) (preparedObservation, error) {
 	observation.ID = fmt.Sprintf("obs-%06d", len(store.items)+1)
 	observation.ComparisonID = store.comparisonID
 	observation.ContentHash = contentHash(observation.ReturnedContent)
 	observation.Locations = compactLocations(observation.Locations)
 	data, err := json.Marshal(observation)
+	return preparedObservation{value: observation, data: data}, err
+}
+
+func (store *observationStore) append(observation Observation) (string, error) {
+	prepared, err := store.prepare(observation)
 	if err != nil {
 		return "", err
+	}
+	return store.appendPrepared(prepared)
+}
+
+func (store *observationStore) appendPrepared(prepared preparedObservation) (string, error) {
+	observation, data := prepared.value, prepared.data
+	if observation.ID != fmt.Sprintf("obs-%06d", len(store.items)+1) || observation.ComparisonID != store.comparisonID {
+		return "", fmt.Errorf("observation snapshot changed before persistence")
 	}
 	handle, err := os.OpenFile(store.path, os.O_WRONLY|os.O_APPEND, 0600)
 	if err != nil {
@@ -204,4 +222,40 @@ func validateContexts(contexts []Context) error {
 		seen[captured.ID] = true
 	}
 	return nil
+}
+
+func (item Observation) receipt(content string) string {
+	var changes strings.Builder
+	if item.ToolName == "file_read_diff" && strings.Contains(content, "@@ ") {
+		gap := false
+		for line := range strings.SplitAfterSeq(content, "\n") {
+			if strings.HasPrefix(line, " ") {
+				if !gap {
+					changes.WriteString("...\n")
+				}
+				gap = true
+				continue
+			}
+			gap = false
+			changes.WriteString(line)
+		}
+	}
+	replay := map[string]any{"kind": "observation", "id": item.ID, "max_bytes": 65536}
+
+	receipt, err := json.Marshal(struct {
+		ID        string         `json:"observation_id"`
+		Tool      string         `json:"tool_name"`
+		Side      string         `json:"side,omitempty"`
+		Revision  string         `json:"revision,omitempty"`
+		Hash      string         `json:"content_hash"`
+		Truncated bool           `json:"truncated"`
+		Omitted   bool           `json:"omitted"`
+		Changes   string         `json:"diff_without_context,omitempty"`
+		Read      string         `json:"read_with"`
+		Replay    map[string]any `json:"replay_arguments"`
+	}{item.ID, item.ToolName, item.Side, item.Revision, item.ContentHash, item.Truncated, true, changes.String(), "context_read only if omitted context matters; follow cursor for subsequent pages", replay})
+	if err != nil {
+		return ""
+	}
+	return string(receipt)
 }

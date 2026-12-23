@@ -44,6 +44,8 @@ func (client *budgetClient) CompletionsWithCtx(ctx context.Context, request llm.
 }
 
 func (client *budgetClient) FinalSubmission(ctx context.Context, request llm.ChatRequest) (*llm.ChatResponse, bool, error) {
+	// Final prose alone cannot enter the validated report.
+	request.ToolChoice = "required"
 	return client.complete(ctx, request, true)
 }
 

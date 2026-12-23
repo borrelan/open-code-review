@@ -16,6 +16,7 @@ import (
 	"github.com/alibaba/open-code-review/internal/llm"
 	"github.com/alibaba/open-code-review/internal/model"
 	"github.com/alibaba/open-code-review/internal/session"
+	"github.com/alibaba/open-code-review/internal/session/sessiontest"
 	"github.com/alibaba/open-code-review/internal/tool"
 )
 
@@ -147,7 +148,7 @@ func TestReviewExecutionEquivalence(t *testing.T) {
 					}
 					client.sessionKeys[index] = llm.SessionTaskKey("session", string(taskType), "sample.go")
 				}
-				records := deps.Session.GetOrCreateFileSession("sample.go").TaskRecords
+				records := sessiontest.Records(t, deps.Session, "sample.go")
 				for _, tasks := range records {
 					for _, record := range tasks {
 						record.Duration = 0

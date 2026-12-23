@@ -11,6 +11,7 @@ import (
 	"github.com/alibaba/open-code-review/internal/model"
 	"github.com/alibaba/open-code-review/internal/session"
 	"github.com/alibaba/open-code-review/internal/tool"
+	"maps"
 )
 
 type Deps struct {
@@ -63,12 +64,15 @@ type Deps struct {
 
 type Runner struct {
 	*llmloop.Runner
-	deps              Deps
-	toolFailureStreak toolFailureStreakState
+	deps               Deps
+	toolFailureStreak  toolFailureStreakState
+	assessmentsEnabled bool
 }
 
 func NewRunner(deps Deps) *Runner {
-	runner := &Runner{deps: deps}
+	defs, assessmentsEnabled := assessmentToolDefs(deps.MainToolDefs)
+	deps.MainToolDefs = defs
+	runner := &Runner{deps: deps, assessmentsEnabled: assessmentsEnabled}
 	messages := make([]llmloop.MessageTemplate, 0, len(deps.Template.MemoryCompressionTask.Messages))
 	for _, message := range deps.Template.MemoryCompressionTask.Messages {
 		messages = append(messages, llmloop.MessageTemplate{Role: message.Role, Content: message.Content})
@@ -80,7 +84,7 @@ func NewRunner(deps Deps) *Runner {
 		NewRequestMeta:  deps.NewRequestMeta,
 		MaxTokensBudget: deps.MaxTokensBudget,
 	}, llmloop.Task{
-		ToolDefs: deps.MainToolDefs,
+		ToolDefs: llmloop.ReviewTools(deps.MainToolDefs),
 		ExecuteTool: func(ctx context.Context, key string, call llm.ToolCall, record *session.TaskRecord, thinking string) llmloop.ToolOutcome {
 			checkpoint := runner.executeToolCall(ctx, key, call, record, thinking)
 			action := llmloop.Continue
@@ -93,7 +97,7 @@ func NewRunner(deps Deps) *Runner {
 			if action == llmloop.Complete {
 				content = "Task completed successfully."
 			}
-			return llmloop.ToolOutcome{Content: content, Action: action}
+			return llmloop.ToolOutcome{Content: content, Action: action, Receipt: checkpoint.Receipt}
 		},
 		MaxRounds:            deps.Template.MaxToolRequestTimes,
 		MaxContextTokens:     deps.Template.MaxTokens,
@@ -114,6 +118,62 @@ func NewRunner(deps Deps) *Runner {
 	})
 	return runner
 }
+
+func assessmentToolDefs(defs []llm.ToolDef) ([]llm.ToolDef, bool) {
+	hasEvidence, hasDone := false, false
+	for _, def := range defs {
+		if def.Type != "function" {
+			continue
+		}
+		hasEvidence = hasEvidence || def.Function.Name == "evidence_read"
+		hasDone = hasDone || def.Function.Name == "task_done"
+	}
+	if !hasEvidence || !hasDone {
+		return defs, false
+	}
+	out := append([]llm.ToolDef(nil), defs...)
+	for i := range out {
+		if out[i].Function.Name != "task_done" {
+			continue
+		}
+		params := maps.Clone(out[i].Function.Parameters)
+		if params == nil {
+			params = map[string]any{"type": "object"}
+		}
+		properties, _ := params["properties"].(map[string]any)
+		properties = maps.Clone(properties)
+		if properties == nil {
+			properties = make(map[string]any)
+		}
+		if state, ok := properties["state"].(map[string]any); ok && state != nil {
+			state = maps.Clone(state)
+			state["description"] = "Supply explicit DONE with assessments for all selected paths, or FAILED if unable to complete."
+			properties["state"] = state
+		}
+		properties["assessments"] = map[string]any{
+			"type":        "array",
+			"description": "For a scoped review group, attest exactly once per selected path with a short specific review disposition. Do not claim completion for unreviewed changes.",
+			"items": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"path":       map[string]any{"type": "string"},
+					"assessment": map[string]any{"type": "string", "minLength": 1},
+				},
+				"required":             []string{"path", "assessment"},
+				"additionalProperties": false,
+			},
+		}
+		params["properties"] = properties
+		out[i].Function.Parameters = params
+		out[i].Function.RawDefinition = nil
+		out[i].Function.Description += " For scoped review groups, DONE requires assessments for every selected path; FAILED remains available when review cannot complete."
+	}
+	return out, true
+}
+
+// RequiresAssessments reports whether scoped completion needs a disposition
+// for every selected path, even if some already have inline findings.
+func (r *Runner) RequiresAssessments() bool { return r.assessmentsEnabled }
 
 func (r *Runner) RunMainTask(ctx context.Context, messages []llm.Message, taskKey string) (bool, llmloop.MainLoopStop, error) {
 	result, err := r.Run(ctx, messages, taskKey)

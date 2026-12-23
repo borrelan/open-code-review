@@ -821,17 +821,12 @@ dispatchLoop:
 			}
 			if !completed {
 				if stop != nil {
-					// A group that stopped short of task_done may still have produced
-					// usable output for some of its files before the round/token
-					// budget ran out. Classify per file rather than per group so a
-					// file that already has comments lands in Completed instead of
-					// Failed — otherwise a single stuck file drags its whole group
-					// (and, when nothing else was dispatched, the whole run) down to
-					// terminal_state=failed even though real coverage exists.
+					// Only legacy reviews infer partial coverage from a comment.
+					// Scoped findings stay visible but cannot seed a resume checkpoint.
 					var failedCount int64
 					for _, d := range g.Diffs {
 						fingerprint := reviewItemFingerprint(a.reviewMode(), d)
-						if comments := a.args.CommentCollector.CommentsForPath(d.NewPath); len(comments) > 0 {
+						if comments := a.args.CommentCollector.CommentsForPath(d.NewPath); len(comments) > 0 && !a.runner.RequiresAssessments() {
 							a.markCompleted(d)
 							a.session.RecordReviewItemDone(d.NewPath, d.OldPath, d.NewPath, fingerprint, comments)
 							continue
@@ -1567,13 +1562,21 @@ func (a *Agent) executeGroupSubtask(ctx context.Context, g FileGroup) (bool, *su
 	}
 
 	maxRounds := a.args.Template.ReviewRounds()
+	var reads *reviewtask.ReadSnapshot
+	mode := a.reviewMode()
+	sealed := a.args.SealedInput
+	pinned := sealed != nil && sealed.ResolvedHead != "" && (mode == session.ReviewModeRange || mode == session.ReviewModeCommit)
+	if pinned && (maxRounds > 1 || (!a.args.SkipFilter && a.args.Template.ReviewFilterTask != nil)) {
+		reads = reviewtask.NewReadSnapshot(localEvidencePromptBytes)
+	}
 
-	// Per-path baselines for concurrency-safe round-delta computation.
+	// Preserve pre-group comments even when newer evidence revises a prior round.
 	baseline := make(map[string]int, len(g.Diffs))
 	for _, d := range g.Diffs {
 		baseline[d.NewPath] = len(a.args.CommentCollector.CommentsForPath(d.NewPath))
 	}
 
+	groupStart := maps.Clone(baseline)
 	var (
 		confirmed []model.LlmComment
 		lastStop  *subtaskStop
@@ -1616,6 +1619,14 @@ func (a *Agent) executeGroupSubtask(ctx context.Context, g FileGroup) (bool, *su
 		if round == 1 && a.args.LocalEvidence != nil && len(messages) == len(a.args.Template.MainTask.Messages) {
 			a.recordWarning("local_evidence_omitted", groupKey, "analyzer context could not fit; preserving the complete selected diff")
 		}
+		if round > 1 && reads != nil {
+			messages = a.appendGroupReads(messages, reads, groupKey)
+			tokens = llmloop.CountMessagesTokens(messages)
+		}
+		if enriched := a.appendSelectedContext(messages, g.Diffs); len(enriched) > len(messages) {
+			messages = enriched
+			tokens = llmloop.CountMessagesTokens(messages)
+		}
 		if stop := a.checkPromptBudget(ctx, tokens, groupKey, round); stop != nil {
 			if round == 1 {
 				return false, stop, nil
@@ -1623,12 +1634,17 @@ func (a *Agent) executeGroupSubtask(ctx context.Context, g FileGroup) (bool, *su
 			break
 		}
 
+		beforeReads := reads.Context(localEvidencePromptBytes)
 		mainCompleted, mainStop, err := func() (bool, llmloop.MainLoopStop, error) {
 			ctx, mainSpan := telemetry.StartSpan(ctx, "main.loop")
 			defer mainSpan.End()
 			telemetry.SetAttr(mainSpan, "group.label", groupKey)
 			telemetry.SetAttr(mainSpan, "round", round)
-			completed, stop, err := a.runner.RunMainTask(ctx, messages, groupKey)
+			paths := make([]string, len(g.Diffs))
+			for i, d := range g.Diffs {
+				paths[i] = effectivePath(d)
+			}
+			completed, stop, err := a.runner.RunMainTaskWithReads(ctx, messages, groupKey, reads, paths...)
 			if err != nil {
 				mainSpan.SetStatus(codes.Error, err.Error())
 				mainSpan.RecordError(err)
@@ -1650,19 +1666,24 @@ func (a *Agent) executeGroupSubtask(ctx context.Context, g FileGroup) (bool, *su
 		if a.args.CommentWorkerPool != nil {
 			a.args.CommentWorkerPool.AwaitKey(groupKey)
 		}
-		a.executeGroupReviewFilter(ctx, g, baseline)
-
-		// Compute newly confirmed comments from this round.
-		var newlyConfirmed []model.LlmComment
+		recheck := false
+		from := baseline
+		if reads != nil && mainCompleted {
+			from = groupStart
+			// New evidence can disprove an earlier issue without producing a replacement.
+			if round > 1 && beforeReads != reads.Context(localEvidencePromptBytes) {
+				recheck = true
+			}
+		}
+		a.filterGroupRound(ctx, g, from, baseline, rule, reads, recheck)
+		confirmed = nil
+		added := false
 		for _, d := range g.Diffs {
 			all := a.args.CommentCollector.CommentsForPath(d.NewPath)
-			if b := baseline[d.NewPath]; len(all) > b {
-				newlyConfirmed = append(newlyConfirmed, all[b:]...)
-			}
+			added = added || len(all) > baseline[d.NewPath]
+			confirmed = append(confirmed, all[min(groupStart[d.NewPath], len(all)):]...)
 			baseline[d.NewPath] = len(all)
 		}
-		confirmed = append(confirmed, newlyConfirmed...)
-
 		if !mainCompleted {
 			if mainStop == llmloop.StopTokenBudget {
 				// The runner stopped this conversation on the aggregate budget. Surface
@@ -1684,7 +1705,7 @@ func (a *Agent) executeGroupSubtask(ctx context.Context, g FileGroup) (bool, *su
 		}
 		completed = true
 
-		if len(newlyConfirmed) == 0 {
+		if !added {
 			fmt.Fprintf(stdout.Writer(), "[ocr] Round %d/%d added no new findings for group %q; stopping early\n", round, maxRounds, groupKey)
 			break
 		}
@@ -1707,29 +1728,16 @@ var filterTools = []llm.ToolDef{
 	{
 		Type: "function",
 		Function: llm.FunctionDef{
-			Name: "report_incorrect_comments",
-			Description: "Report review comments that this diff proves to be factually wrong: either the code they target is absent from the diff, " +
-				"or one diff line literally contradicts their central claim. For every id listed you must be able to name that line. " +
-				"Do not use this for comments you merely find unconvincing, unverifiable, or low-value, nor for comments about memory safety, " +
-				"concurrency, linkage consistency, unused parameters, or behavioral changes.",
-			// Field order matters and is load-bearing. Go serializes these
-			// properties alphabetically, so "analysis" is emitted before
-			// "comment_ids" and the model reasons before it commits. With the
-			// order reversed it picks ids first and cannot retract them: replaying
-			// recorded sessions showed it writing "this is a protected subject, I
-			// should not remove it" in the later field while the id stayed in the
-			// earlier one. Do not rename these fields into a different relative
-			// order.
+			Name:        "report_incorrect_comments",
+			Description: "Report contradicted, duplicate or unsupported comments and preferences without a concrete consequence. Keep supported risks and actionable test gaps.",
+			// Alphabetical serialization puts the assessment before the removal decision.
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"analysis": map[string]any{
-						"type": "array",
-						"description": "Work through every candidate comment BEFORE deciding. One entry per candidate: its id, " +
-							"whether its subject hits the protected-subject veto (Step 1) or the value veto (Step 2), " +
-							"the exact diff line that refutes it if any, and your final call. " +
-							"Only ids you conclude here as removable may appear in comment_ids.",
-						"items": map[string]any{"type": "string"},
+						"type":        "array",
+						"description": "Assess each candidate by ID before deciding. Give a short evidence-based reason and keep/remove verdict. List only removals in comment_ids.",
+						"items":       map[string]any{"type": "string"},
 					},
 					"comment_ids": map[string]any{
 						"type":        "array",
@@ -1744,9 +1752,8 @@ var filterTools = []llm.ToolDef{
 	{
 		Type: "function",
 		Function: llm.FunctionDef{
-			Name: "approve_all_comments",
-			Description: "Keep every review comment. Call this whenever no comment clears the removal bar — including when comments look doubtful, " +
-				"cannot be verified from the diff alone, or seem minor. This is the expected outcome for most files.",
+			Name:        "approve_all_comments",
+			Description: "Keep every candidate when none meets the removal criteria.",
 			Parameters: map[string]any{
 				"type":       "object",
 				"properties": map[string]any{},
@@ -1948,6 +1955,10 @@ func (a *Agent) executeGroupPlanPhase(ctx context.Context, g FileGroup, concaten
 // are candidates for filtering (per-round isolation). When from is nil, all
 // comments for the group's paths are filtered (legacy full-group behavior).
 func (a *Agent) executeGroupReviewFilter(ctx context.Context, g FileGroup, from map[string]int) {
+	a.filterGroupRound(ctx, g, from, nil, a.resolveGroupSystemRule(g.Diffs), nil, false)
+}
+
+func (a *Agent) filterGroupRound(ctx context.Context, g FileGroup, from, baseline map[string]int, rule string, reads *reviewtask.ReadSnapshot, recheck bool) {
 	groupKey := fileGroupKey(g.Diffs)
 	ctx, span := telemetry.StartSpan(ctx, "review_filter.execute")
 	defer span.End()
@@ -1970,6 +1981,7 @@ func (a *Agent) executeGroupReviewFilter(ctx context.Context, g FileGroup, from 
 		pathIdx int
 	}
 	var candidates []filterCandidate
+	hasNew := false
 	for _, d := range g.Diffs {
 		all := a.args.CommentCollector.CommentsForPath(d.NewPath)
 		start := 0
@@ -1977,10 +1989,11 @@ func (a *Agent) executeGroupReviewFilter(ctx context.Context, g FileGroup, from 
 			start = min(from[d.NewPath], len(all))
 		}
 		for i := start; i < len(all); i++ {
+			hasNew = hasNew || i >= baseline[d.NewPath]
 			candidates = append(candidates, filterCandidate{cm: all[i], pathIdx: i})
 		}
 	}
-	if len(candidates) == 0 {
+	if len(candidates) == 0 || (!hasNew && !recheck) {
 		return
 	}
 	telemetry.SetAttr(span, "comments.before", len(candidates))
@@ -1998,6 +2011,26 @@ func (a *Agent) executeGroupReviewFilter(ctx context.Context, g FileGroup, from 
 	for _, m := range ft.Messages {
 		messages = append(messages, llm.NewTextMessage(m.Role, replacer.Replace(m.Content)))
 	}
+
+	limit := llmloop.PromptTokenLimit(a.args.Template.MaxTokens)
+	if limit > 0 && countMessagesTokens(messages) > limit {
+		a.recordWarning("review_filter_unavailable", groupKey, "filter input exceeds prompt budget; candidates retained without validation")
+		return
+	}
+	if rule != "" {
+		msg := llm.NewTextMessage("user", "Applicable project rules\n"+rule)
+		if limit > 0 && countMessagesTokens(append(messages, msg)) > limit {
+			a.recordWarning("review_filter_context_omitted", groupKey, "project rules exceeded the prompt budget")
+		} else {
+			messages = append(messages, msg)
+		}
+	}
+	before := len(messages)
+	messages = a.appendLocalEvidence(messages, g.Diffs)
+	if a.args.LocalEvidence != nil && len(messages) == before {
+		a.recordWarning("local_evidence_omitted", groupKey, "filter analyzer context exceeded the prompt budget")
+	}
+	messages = a.appendGroupReads(messages, reads, groupKey)
 
 	fs := a.session.GetOrCreateFileSession(groupKey)
 	rec := fs.AppendTaskRecord(session.ReviewFilterTask, messages)
@@ -2018,6 +2051,7 @@ func (a *Agent) executeGroupReviewFilter(ctx context.Context, g FileGroup, from 
 		telemetry.RecordLLMResult(llmSpan, duration, 0, err)
 		llmSpan.End()
 		rec.SetError(err, duration)
+		a.recordWarning("review_filter_unavailable", groupKey, "filter request failed; candidates retained without validation")
 		fmt.Fprintf(stdout.Writer(), "[ocr] Review filter failed for group %q: %v\n", groupKey, err)
 		span.SetStatus(codes.Error, err.Error())
 		span.RecordError(err)
@@ -2035,6 +2069,9 @@ func (a *Agent) executeGroupReviewFilter(ctx context.Context, g FileGroup, from 
 	indices := parseFilterToolCalls(resp.ToolCalls(), len(candidates))
 	if indices == nil {
 		indices = parseFilterResponse(resp.Content(), len(candidates))
+	}
+	if indices == nil {
+		a.recordWarning("review_filter_unavailable", groupKey, "filter returned no recognized decision; candidates retained without validation")
 	}
 	telemetry.SetAttr(span, "comments.filtered", len(indices))
 	if len(indices) == 0 {
@@ -2058,6 +2095,12 @@ func (a *Agent) executeGroupReviewFilter(ctx context.Context, g FileGroup, from 
 	}
 	var totalRemoved int
 	for path, idxSet := range perPath {
+		prior := baseline[path]
+		for index := range idxSet {
+			if index < prior {
+				baseline[path]--
+			}
+		}
 		a.args.CommentCollector.RemoveByPathAndIndices(path, idxSet)
 		totalRemoved += len(idxSet)
 	}

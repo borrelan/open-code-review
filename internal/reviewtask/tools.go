@@ -14,7 +14,9 @@ import (
 	"github.com/alibaba/open-code-review/internal/session"
 	"github.com/alibaba/open-code-review/internal/telemetry"
 	"github.com/alibaba/open-code-review/internal/tool"
+	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // executeToolCall dispatches a single tool call from the LLM response and
@@ -35,6 +37,9 @@ func (r *Runner) executeToolCall(ctx context.Context, taskKey string, call llm.T
 		}
 		rawState, hasState := args["state"]
 		if !hasState {
+			if paths, _ := ctx.Value(assessmentPathsKey{}).([]string); len(paths) > 0 {
+				return tool.Of("Error: scoped task_done requires explicit state DONE or FAILED; DONE also requires assessments for each selected path.")
+			}
 			return tool.Complete()
 		}
 		state, ok := rawState.(string)
@@ -43,6 +48,11 @@ func (r *Runner) executeToolCall(ctx context.Context, taskKey string, call llm.T
 		}
 		switch state {
 		case "DONE":
+			if paths, _ := ctx.Value(assessmentPathsKey{}).([]string); len(paths) > 0 {
+				if err := validateAssessments(args["assessments"], paths); err != nil {
+					return tool.Of("Error: " + err.Error())
+				}
+			}
 			return tool.Complete()
 		case "FAILED":
 			return tool.Fail("task_done reported FAILED")
@@ -203,7 +213,7 @@ func (r *Runner) executeToolCall(ctx context.Context, taskKey string, call llm.T
 	// Synchronous path for all other tools
 	telemetry.PrintToolCallStarted(toolName, args)
 	_, toolSpan := telemetry.StartToolSpan(ctx, toolName)
-	result, err := p.Execute(ctx, args)
+	result, observed, err := tool.ExecuteObserved(ctx, p, args)
 	dur := time.Since(startTime)
 	ok := err == nil
 	telemetry.RecordToolResult(toolSpan, toolName, dur.Milliseconds(), err)
@@ -220,12 +230,47 @@ func (r *Runner) executeToolCall(ctx context.Context, taskKey string, call llm.T
 		}
 		return r.toolFailureResult(taskKey, toolName, fmt.Sprintf("Error executing tool %s: %v", toolName, err))
 	}
+	reads, _ := ctx.Value(readSnapshotKey{}).(*ReadSnapshot)
+	if observed {
+		reads.capture(ctx, toolName, args, result)
+	}
 	telemetry.PrintToolCallFinished(toolName, dur)
 	if rec != nil {
 		rec.AddToolResult(toolName, call.Function.Arguments, result)
 	}
 	r.resetToolFailureStreak(taskKey, toolName)
-	return tool.Of(result)
+	checkpoint := tool.Of(result)
+	if reads != nil && observed && len(result) > 2048 && ctx.Err() == nil {
+		checkpoint.Receipt = readReceipt(result)
+	}
+	return checkpoint
+}
+
+func validateAssessments(raw any, paths []string) error {
+	items, ok := raw.([]any)
+	if !ok || len(items) != len(paths) {
+		return fmt.Errorf("task_done DONE requires exactly one assessment per selected path %q; submit assessments [{path, assessment}]", paths)
+	}
+	remaining := make(map[string]bool, len(paths))
+	for _, path := range paths {
+		remaining[path] = true
+	}
+	for _, item := range items {
+		entry, ok := item.(map[string]any)
+		if !ok || len(entry) != 2 {
+			return fmt.Errorf("each assessment must contain only path and assessment strings")
+		}
+		path, pathOK := entry["path"].(string)
+		assessment, assessmentOK := entry["assessment"].(string)
+		if !pathOK || !remaining[path] {
+			return fmt.Errorf("assessment path is duplicate or unselected; use every exact selected path once: %q", paths)
+		}
+		if !assessmentOK || strings.TrimSpace(assessment) == "" || !utf8.ValidString(assessment) {
+			return fmt.Errorf("assessment must be a nonempty specific review disposition")
+		}
+		delete(remaining, path)
+	}
+	return nil
 }
 
 // parseToolArgs returns a writable map even for JSON null, matching

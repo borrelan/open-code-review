@@ -170,7 +170,6 @@ func callGroupingLLM(ctx context.Context, diffs []model.Diff, client llm.LLMClie
 			groups = nil
 			err = fmt.Errorf("grouping LLM panicked: %v", r)
 			if rec != nil {
-				rec.Response = nil
 				rec.SetError(err, time.Since(startTime))
 			}
 		}
