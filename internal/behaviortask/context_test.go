@@ -100,6 +100,29 @@ func TestUTF8PageAndContextValidation(test *testing.T) {
 	}
 }
 
+func TestInventoryMarksSamePathChanges(t *testing.T) {
+	code := codeTools{scope: []Change{
+		{OldPath: "same.go", NewPath: "same.go"},
+		{NewPath: "new", Added: true},
+		{OldPath: "gone", NewPath: "gone", Deleted: true},
+		{OldPath: "old", NewPath: "moved", Renamed: true},
+		{NewPath: "excluded", ExcludedReason: "outside"},
+	}}
+	got := code.inventory()
+	if len(got) != 5 || got[0].Kind != "modified" || got[0].Path != "same.go" || got[0].From != "" || got[1].Kind != "added" || got[2].Kind != "deleted" || got[3].Kind != "renamed" || got[3].From != "old" || got[4].ExcludedReason != "outside" || got[4].PatchBytes != 0 {
+		t.Fatal(got)
+	}
+	runner := newTestRunner(t, fixture(t), nil, nil)
+	messages, err := runner.messages()
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := messages[len(messages)-1].ExtractText()
+	if !strings.Contains(body, `"path":"main.go","change":"modified","patch_bytes":`) || len(runner.code.diffs["main.go"].Diff) == 0 {
+		t.Fatal("request omitted modified patch identity")
+	}
+}
+
 func TestLargeInventoryIsPagedBeforeFirstRequest(test *testing.T) {
 	runner := newTestRunner(test, fixture(test), nil, nil)
 	runner.deps.Template.MaxTokens = 16000

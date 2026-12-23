@@ -17,6 +17,7 @@ import (
 	"github.com/alibaba/open-code-review/internal/llmloop"
 	"github.com/alibaba/open-code-review/internal/model"
 	"github.com/alibaba/open-code-review/internal/session"
+	"github.com/alibaba/open-code-review/internal/session/sessiontest"
 	"github.com/alibaba/open-code-review/internal/tool"
 )
 
@@ -335,6 +336,9 @@ func TestExecuteReviewFilter_OmitsToolChoiceAndFailsOpenWithoutToolCall(t *testi
 
 	a.executeGroupReviewFilter(context.Background(), FileGroup{Label: "a.go", Diffs: []model.Diff{{NewPath: "a.go", Diff: "+x"}}}, nil)
 
+	if warnings := a.Warnings(); len(warnings) != 1 || warnings[0].Type != "review_filter_unavailable" {
+		t.Fatalf("unvalidated comments need a warning: %+v", warnings)
+	}
 	if client.calls != 1 {
 		t.Fatalf("LLM calls = %d, want 1", client.calls)
 	}
@@ -432,6 +436,9 @@ func TestExecuteReviewFilter_LLMError(t *testing.T) {
 
 	a.executeGroupReviewFilter(context.Background(), FileGroup{Label: "a.go", Diffs: []model.Diff{{NewPath: "a.go", Diff: "+x"}}}, nil)
 
+	if warnings := a.Warnings(); len(warnings) != 1 || warnings[0].Type != "review_filter_unavailable" {
+		t.Fatalf("unvalidated comments need a warning: %+v", warnings)
+	}
 	comments := collector.CommentsForPath("a.go")
 	if len(comments) != 1 {
 		t.Errorf("comments should be unchanged on LLM error, got %d", len(comments))
@@ -678,7 +685,7 @@ func TestExecuteGroupPlanPhase(t *testing.T) {
 	}
 	// The plan record is filed under the group key, not any single member, so the
 	// retry report and the resume checkpoint join on the same string.
-	if recs := sess.GetOrCreateFileSession("helper.go,main.go").TaskRecords[session.PlanTask]; len(recs) != 1 {
+	if recs := sessiontest.Records(t, sess, "helper.go,main.go")[session.PlanTask]; len(recs) != 1 {
 		t.Errorf("group file session holds %d plan records, want 1", len(recs))
 	}
 }

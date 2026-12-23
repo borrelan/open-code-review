@@ -149,20 +149,16 @@ func TestAppendTaskRecord_DefensiveCopy(t *testing.T) {
 	fs := sh.GetOrCreateFileSession("file.go")
 
 	msgs := []llm.Message{llm.NewTextMessage("user", "original")}
-	rec := fs.AppendTaskRecord(MainTask, msgs)
+	fs.AppendTaskRecord(MainTask, msgs)
 	msgs[0] = llm.NewTextMessage("user", "mutated")
 
-	if rec.RequestMessages[0].ExtractText() == "mutated" {
+	request := historyEvent(t, sh, "llm_request")
+	if request["messages"].([]any)[0].(map[string]any)["content"] != "original" {
 		t.Error("AppendTaskRecord should store a copy of messages")
 	}
 }
 
-// TestAppendTaskRecord_CopiesNativeAndReasoningContent guards copyMessages'
-// own "deep copy" contract: an assistant history message carrying replay
-// state must keep that state in TaskRecord.RequestMessages too, not just in
-// the JSONL projection (copyMessagesForJSON) — otherwise anything reading the
-// in-memory record (e.g. a future compression/export path) would silently see
-// an incomplete turn.
+// Historical replay state must remain lossless in the authoritative journal.
 func TestAppendTaskRecord_CopiesNativeAndReasoningContent(t *testing.T) {
 	sh := New("/tmp/repo", "main", "model", SessionOptions{})
 	fs := sh.GetOrCreateFileSession("file.go")
@@ -174,21 +170,22 @@ func TestAppendTaskRecord_CopiesNativeAndReasoningContent(t *testing.T) {
 		llm.NewTextMessage("user", "hi"),
 		llm.NewToolCallMessage("", nil, native, "reasoning text"),
 	}
-	rec := fs.AppendTaskRecord(MainTask, msgs)
-
-	got := rec.RequestMessages[1]
-	if got.ReasoningContent != "reasoning text" {
-		t.Errorf("ReasoningContent = %q, want %q", got.ReasoningContent, "reasoning text")
+	fs.AppendTaskRecord(MainTask, msgs)
+	request := historyEvent(t, sh, "llm_request")
+	got := request["messages"].([]any)[1].(map[string]any)
+	if got["reasoning_content"] != "reasoning text" {
+		t.Fatalf("request reasoning lost: %v", got)
 	}
-	if got.Native.Family != "anthropic-messages" {
-		t.Errorf("Native.Family = %q, want anthropic-messages", got.Native.Family)
+	np := got["native_payload"].(map[string]any)
+	if np["family"] != "anthropic-messages" {
+		t.Fatalf("native family lost: %v", np)
 	}
-	payload, ok := got.Native.Payload.(anthropic.MessageParam)
-	if !ok {
-		t.Fatalf("Native.Payload type = %T, want anthropic.MessageParam", got.Native.Payload)
+	payload, err := json.Marshal(np["payload"])
+	if err != nil {
+		t.Fatal(err)
 	}
-	if len(payload.Content) != 1 || payload.Content[0].OfThinking == nil || payload.Content[0].OfThinking.Signature != "sig-copy" {
-		t.Errorf("Native.Payload signature not preserved: %+v", payload)
+	if !bytes.Contains(payload, []byte(`"signature":"sig-copy"`)) {
+		t.Fatalf("native signature lost: %s", payload)
 	}
 }
 
@@ -214,26 +211,52 @@ func TestSetResponse(t *testing.T) {
 
 	rec.SetResponse(resp, 2*time.Second)
 
-	if rec.Response == nil {
-		t.Fatal("Response should be set")
+	response := historyEvent(t, sh, "llm_response")
+	if response["content"] != "response text" || response["reasoning_content"] != "because the diff touches auth code" || response["model"] != "gpt-4" {
+		t.Fatalf("response projection lost data: %v", response)
 	}
-	if rec.Response.Content != "response text" {
-		t.Errorf("Content = %q", rec.Response.Content)
+	usage := response["usage"].(map[string]any)
+	if usage["prompt_tokens"] != float64(100) || usage["completion_tokens"] != float64(50) {
+		t.Fatalf("usage=%v", usage)
 	}
-	if rec.Response.ReasoningContent != "because the diff touches auth code" {
-		t.Errorf("ReasoningContent = %q", rec.Response.ReasoningContent)
+	if response["duration_ms"] != float64(2000) {
+		t.Fatalf("duration=%v", response["duration_ms"])
 	}
-	if rec.Response.Model != "gpt-4" {
-		t.Errorf("Model = %q", rec.Response.Model)
-	}
-	if rec.Response.Usage.PromptTokens != 100 {
-		t.Errorf("PromptTokens = %d", rec.Response.Usage.PromptTokens)
-	}
-	if rec.Response.Usage.CompletionTokens != 50 {
-		t.Errorf("CompletionTokens = %d", rec.Response.Usage.CompletionTokens)
-	}
-	if rec.Duration != 2*time.Second {
-		t.Errorf("Duration = %v", rec.Duration)
+}
+
+func TestPendingRequestUsageAndRelease(t *testing.T) {
+	for _, outcome := range []string{"response", "error", "empty"} {
+		t.Run(outcome, func(t *testing.T) {
+			setTestHome(t, t.TempDir())
+			history := New(t.TempDir(), "main", "synthetic", SessionOptions{})
+			messages := []llm.Message{llm.NewTextMessage("user", "original prompt"), llm.NewToolCallMessage("", []llm.ToolCall{{ID: "c", Function: llm.FunctionCall{Name: "read", Arguments: `{"path":"a.go"}`}}}, llm.NativeTurn{Family: "openai-chat-completions", Payload: llm.ReasoningPayload("opaque reasoning")}, "readable reasoning")}
+			wantPrompt := 0
+			for _, message := range messages {
+				wantPrompt += llm.CountTokens(message.ExtractText()) + message.EstimatedTokens()
+			}
+			record := history.GetOrCreateFileSession("a.go").AppendTaskRecord(MainTask, messages)
+			messages[0] = llm.NewTextMessage("user", "caller replaced its slice")
+			content := "answer"
+			switch outcome {
+			case "response":
+				record.SetResponse(&llm.ChatResponse{Choices: []llm.Choice{{Message: llm.ResponseMessage{Content: &content}}}}, time.Second)
+			case "error":
+				record.SetError(errors.New("deadline"), time.Second)
+			case "empty":
+				record.SetResponse(nil, time.Second)
+			}
+			if record.requestMessages != nil {
+				t.Fatal("finished handle retained pending request")
+			}
+			if outcome == "response" {
+				usage := historyEvent(t, history, "llm_response")["usage"].(map[string]any)
+				if usage["prompt_tokens"] != float64(wantPrompt) || usage["completion_tokens"] != float64(llm.CountTokens(content)) {
+					t.Fatalf("fallback usage changed: %v", usage)
+				}
+			} else if historyEvent(t, history, "llm_error")["request_no"] != float64(1) || history.LLMFailures() != 1 {
+				t.Fatal("failure identity/counter changed")
+			}
+		})
 	}
 }
 
@@ -307,10 +330,6 @@ func TestSetResponse_PersistsNativePayload(t *testing.T) {
 	}
 	rec.SetResponse(resp, time.Second)
 	sh.Finalize()
-
-	if rec.Response.Native.Family != "anthropic-messages" {
-		t.Errorf("in-memory Native.Family = %q, want anthropic-messages", rec.Response.Native.Family)
-	}
 
 	records := readJSONLRecords(t, sessionJSONLPath(t, repoDir, sh.SessionID))
 	var found bool
@@ -488,21 +507,9 @@ func TestAddToolResult(t *testing.T) {
 
 	rec.AddToolResult("file_read", `{"path":"main.go"}`, "package main")
 
-	if len(rec.ToolResults) != 1 {
-		t.Fatalf("len = %d", len(rec.ToolResults))
-	}
-	tr := rec.ToolResults[0]
-	if tr.ToolName != "file_read" {
-		t.Errorf("ToolName = %q", tr.ToolName)
-	}
-	if tr.Arguments != `{"path":"main.go"}` {
-		t.Errorf("Arguments = %q", tr.Arguments)
-	}
-	if tr.Result != "package main" {
-		t.Errorf("Result = %q", tr.Result)
-	}
-	if !tr.OK {
-		t.Error("successful tool result marked failed")
+	result := historyEvent(t, sh, "tool_call")
+	if result["tool_name"] != "file_read" || result["arguments"] != `{"path":"main.go"}` || result["result"] != "package main" || result["ok"] != true {
+		t.Fatalf("tool result=%v", result)
 	}
 }
 
@@ -514,18 +521,6 @@ func TestAddToolFailure(t *testing.T) {
 	rec := fs.AppendTaskRecord(MainTask, nil)
 
 	rec.AddToolFailure("code_search", `{"search_text":"needle"}`, "git grep failed", 25*time.Millisecond)
-
-	if len(rec.ToolResults) != 1 {
-		t.Fatalf("len = %d", len(rec.ToolResults))
-	}
-	result := rec.ToolResults[0]
-	if result.ToolName != "code_search" || result.Arguments != `{"search_text":"needle"}` ||
-		result.OK || result.Result != "git grep failed" {
-		t.Errorf("failure result = %+v", result)
-	}
-	if result.Duration != 25*time.Millisecond {
-		t.Errorf("Duration = %s, want 25ms", result.Duration)
-	}
 
 	if err := sh.Finalize(); err != nil {
 		t.Fatalf("Finalize: %v", err)
@@ -540,6 +535,9 @@ func TestAddToolFailure(t *testing.T) {
 	}
 	if persisted == nil {
 		t.Fatal("failed tool call was not persisted")
+	}
+	if persisted["tool_name"] != "code_search" || persisted["result"] != "git grep failed" {
+		t.Fatalf("failure result=%v", persisted)
 	}
 	if ok, _ := persisted["ok"].(bool); ok {
 		t.Errorf("persisted failure has ok=true: %+v", persisted)
@@ -654,13 +652,19 @@ func TestAppendTaskRecord_CopiesToolCallExtraContent(t *testing.T) {
 		Function:     llm.FunctionCall{Name: "file_read", Arguments: "{}"},
 		ExtraContent: extra,
 	}}
-	rec := fs.AppendTaskRecord(MainTask, []llm.Message{
+	fs.AppendTaskRecord(MainTask, []llm.Message{
 		llm.NewToolCallMessage("", toolCalls, llm.NativeTurn{}, ""),
 	})
 
 	copy(extra, json.RawMessage(`{"google":{"thought_signature":"sig-b"}}`))
 
-	got := rec.RequestMessages[0].ToolCalls[0].ExtraContent
+	request := historyEvent(t, sh, "llm_request")
+	message := request["messages"].([]any)[0].(map[string]any)
+	call := message["tool_calls"].([]any)[0].(map[string]any)
+	got, err := json.Marshal(call["extra_content"])
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !bytes.Contains(got, []byte("sig-a")) {
 		t.Errorf("AppendTaskRecord should store a copy of ExtraContent, got %s", got)
 	}
@@ -695,4 +699,19 @@ func TestToolCallsForJSON_KeepsFieldOrder(t *testing.T) {
 	if string(got) != wantWith {
 		t.Errorf("extra_content not appended after the existing fields:\n got  %s\n want %s", got, wantWith)
 	}
+}
+
+// historyEvent reads only the small synthetic journal owned by this test.
+func historyEvent(t *testing.T, history *SessionHistory, kind string) map[string]any {
+	t.Helper()
+	if err := history.Finalize(); err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range readJSONLRecords(t, sessionJSONLPath(t, history.RepoDir, history.SessionID)) {
+		if event["type"] == kind {
+			return event
+		}
+	}
+	t.Fatalf("no %s event", kind)
+	return nil
 }

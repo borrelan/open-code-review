@@ -24,7 +24,7 @@ func withCodeAccessSides(definitions []llm.ToolDef, source string) ([]llm.ToolDe
 	result := append([]llm.ToolDef(nil), definitions...)
 	for index, definition := range result {
 		name := definition.Function.Name
-		if name != "file_read" && name != "file_find" && name != "code_search" {
+		if name != "file_read" && name != "file_find" && name != "code_search" && name != "ast_search" {
 			continue
 		}
 		updated, err := comparisonDefinition(definition.Function, source)

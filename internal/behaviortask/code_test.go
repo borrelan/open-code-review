@@ -172,11 +172,11 @@ func TestFrozenRevisionDoesNotReadWorkspace(test *testing.T) {
 		test.Fatalf("workspace fallback: %s, %v", outcome.Content, err)
 	}
 	input.Resolution.ResolvedBase = strings.Repeat("f", 40)
-	if _, err := prepareCodeTools(context.Background(), input); err == nil {
+	if _, err := prepareCodeTools(context.Background(), input, nil); err == nil {
 		test.Fatal("missing old revision accepted")
 	}
 	input.Resolution = diff.InputResolution{ResolvedHead: "HEAD"}
-	if _, err := prepareCodeTools(context.Background(), input); err == nil {
+	if _, err := prepareCodeTools(context.Background(), input, nil); err == nil {
 		test.Fatal("moving ref accepted")
 	}
 }

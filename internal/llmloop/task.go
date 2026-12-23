@@ -19,6 +19,7 @@ const (
 )
 
 type ToolOutcome struct {
+	Receipt string
 	Content string
 	Action  ToolAction
 }
@@ -26,6 +27,7 @@ type ToolOutcome struct {
 type ToolExecutor func(context.Context, string, llm.ToolCall, *session.TaskRecord, string) ToolOutcome
 
 type ToolCallResult struct {
+	Receipt    string
 	ToolCallID string
 	Name       string
 	Result     string

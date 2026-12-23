@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -369,6 +370,7 @@ func (r *Runner) runMainTask(ctx context.Context, messages []llm.Message, taskKe
 		}
 		started = true
 		rec.SetResponse(resp, duration)
+		st.prefixCached = resp.Usage != nil && resp.Usage.CacheReadTokens > 0
 		totalTokens := int64(0)
 		if resp.Usage != nil {
 			totalTokens = resp.Usage.TotalTokens
@@ -427,7 +429,7 @@ func (r *Runner) runMainTask(ctx context.Context, messages []llm.Message, taskKe
 				})
 				taskCompleted = true
 			} else if cp.Content != "" {
-				results = append(results, ToolCallResult{
+				results = append(results, ToolCallResult{Receipt: cp.Receipt,
 					ToolCallID: call.ID,
 					Name:       call.Function.Name,
 					Result:     cp.Content,
@@ -494,7 +496,11 @@ func (r *Runner) runMainTask(ctx context.Context, messages []llm.Message, taskKe
 func (r *Runner) executeTool(ctx context.Context, definitions []llm.ToolDef, taskKey string, call llm.ToolCall, rec *session.TaskRecord, thinking string) ToolOutcome {
 	for _, definition := range definitions {
 		if definition.Type == "function" && definition.Function.Name == call.Function.Name {
-			return r.task.ExecuteTool(ctx, taskKey, call, rec, thinking)
+			provider, problem := providerCall(definition.Function, call)
+			if problem != "" {
+				return ToolOutcome{Content: problem}
+			}
+			return r.task.ExecuteTool(ctx, taskKey, provider, rec, thinking)
 		}
 	}
 	return ToolOutcome{Content: tool.NotAvailableMsg}
@@ -600,17 +606,29 @@ func (r *Runner) addNextMessage(ctx context.Context, assistantContent string, to
 		next = append(next, llm.NewToolCallMessage(assistantContent, nil, native, reasoningContent))
 	}
 	for _, rs := range results {
-		next = append(next, llm.NewToolResultMessage(rs.ToolCallID, rs.Result))
+		message := llm.NewToolResultMessage(rs.ToolCallID, rs.Result)
+		message.ToolReceipt = rs.Receipt
+		next = append(next, message)
+	}
+	if slices.ContainsFunc(results, func(rs ToolCallResult) bool { return rs.Receipt != "" }) {
+		if decision := reviewDecision(r.task); decision != "" {
+			next = append(next, llm.NewTextMessage("user", decision))
+		}
 	}
 	return r.appendMessages(ctx, next, messages, taskKey, st)
 }
 
 func (r *Runner) appendMessages(ctx context.Context, next []llm.Message, messages *[]llm.Message, taskKey string, st *compressionState) MainLoopStop {
 	maxAllowed := r.task.MaxContextTokens
-	softLimit := int(float64(maxAllowed) * tokenSoftThreshold)
+	softLimit := SoftTokenLimit(maxAllowed)
 	warnLimit := PromptTokenLimit(maxAllowed)
 
 	r.tryApplyPendingCompression(st, messages)
+	// Replacing past reads evicts the cached suffix. Keep a warm prefix until
+	// the incoming batch would put the conversation under context pressure.
+	if !st.prefixCached || CountMessagesTokens(*messages)+CountMessagesTokens(next) >= softLimit {
+		st.compactHistory(messages)
+	}
 	compress := func() error {
 		r.cancelPendingCompression(st)
 		var err error
@@ -647,4 +665,35 @@ func (r *Runner) appendMessages(ctx context.Context, next []llm.Message, message
 	}
 
 	return StopNone
+}
+
+func (st *compressionState) compactHistory(messages *[]llm.Message) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.pendingJob == nil {
+		*messages = compactHistory(*messages)
+	}
+}
+
+// Amortize prefix invalidation over a full replay page of replaceable bodies.
+// Copy before changing messages held by a previous request or trace.
+func compactHistory(messages []llm.Message) []llm.Message {
+	const pageBytes = 65536
+	size := 0
+	for _, m := range messages {
+		if m.Role == "tool" && m.ToolReceipt != "" {
+			size += len(m.ExtractText())
+		}
+	}
+	if size <= pageBytes {
+		return messages
+	}
+	out := slices.Clone(messages)
+	for i, m := range out {
+		if m.Role == "tool" && m.ToolReceipt != "" && len(m.ToolReceipt) < len(m.ExtractText()) {
+			out[i].Content = m.ToolReceipt
+			out[i].ToolReceipt = ""
+		}
+	}
+	return out
 }

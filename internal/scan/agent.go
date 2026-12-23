@@ -509,7 +509,7 @@ func (a *Agent) whyExcluded(it model.ScanItem) model.ExcludeReason {
 		return model.ExcludeNone
 	}
 	ext := extFromPath(path)
-	if ext != "" && !allowedext.IsAllowedExt(ext) {
+	if ext != "" && !allowedext.IsScanExt(ext) {
 		return model.ExcludeExtension
 	}
 	if allowedext.IsExcludedPath(path) {

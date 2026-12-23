@@ -12,6 +12,7 @@ import (
 	"github.com/alibaba/open-code-review/internal/llm"
 	"github.com/alibaba/open-code-review/internal/model"
 	"github.com/alibaba/open-code-review/internal/session"
+	"github.com/alibaba/open-code-review/internal/session/sessiontest"
 	"github.com/alibaba/open-code-review/internal/tool"
 )
 
@@ -103,7 +104,7 @@ func TestCommentLifecycleKeepsKeyWaitsAndRelocationAccounting(t *testing.T) {
 	if comments := runner.CollectPendingComments(); len(comments) != 2 {
 		t.Fatalf("comments lost at final drain: %+v", comments)
 	}
-	records := deps.Session.GetOrCreateFileSession("a.go").TaskRecords[session.ReLocationTask]
+	records := sessiontest.Records(t, deps.Session, "a.go")[session.ReLocationTask]
 	if len(records) != 1 || records[0].Response == nil || records[0].Error != "" {
 		t.Fatalf("relocation session record not finalized: %+v", records)
 	}

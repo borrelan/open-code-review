@@ -23,7 +23,7 @@ func TestBehaviorTemplateIsolation(test *testing.T) {
 	if err != nil {
 		test.Fatal(err)
 	}
-	if definitions, err := toolsconfig.Resolve(catalog, behavior.MainTask.Tools); err != nil || len(definitions) != 6 {
+	if definitions, err := toolsconfig.Resolve(catalog, behavior.MainTask.Tools); err != nil || len(definitions) != 8 {
 		test.Fatalf("definitions: %v, %v", definitions, err)
 	}
 	review, err := LoadDefault()

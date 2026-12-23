@@ -1,6 +1,7 @@
 {
   "default_rule": "default.md",
   "path_rule_map": {
+    "**/*.{md,markdown}": "markdown.md",
     "**/*.properties": "properties.md",
     "**/*{mapper,dao}*.xml": "mapper_dao_xml.md",
     "**/pom.xml": "pom_xml.md",

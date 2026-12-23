@@ -18,7 +18,7 @@ func TestComparisonToolDefinitions(test *testing.T) {
 	if err != nil {
 		test.Fatal(err)
 	}
-	names := []string{"task_done", "code_comment", "code_search", "file_read", "file_read_diff", "file_find"}
+	names := []string{"task_done", "code_comment", "code_search", "ast_search", "file_read", "file_read_diff", "file_find"}
 	base, err := Resolve(entries, names)
 	if err != nil {
 		test.Fatal(err)
@@ -33,7 +33,7 @@ func TestComparisonToolDefinitions(test *testing.T) {
 		if original.Function.Name != updated.Name {
 			test.Fatal("tool order changed")
 		}
-		if updated.Name != "file_read" && updated.Name != "file_find" && updated.Name != "code_search" {
+		if updated.Name != "file_read" && updated.Name != "file_find" && updated.Name != "code_search" && updated.Name != "ast_search" {
 			if !reflect.DeepEqual(original, derived[index]) {
 				test.Fatalf("unrelated tool changed: %s", updated.Name)
 			}
@@ -101,7 +101,7 @@ func TestWorkspaceToolDefinitions(test *testing.T) {
 	if err != nil {
 		test.Fatal(err)
 	}
-	base, err := Resolve(entries, []string{"file_read", "file_find", "code_search", "file_read_diff", "task_done"})
+	base, err := Resolve(entries, []string{"file_read", "file_find", "code_search", "ast_search", "file_read_diff", "task_done"})
 	if err != nil {
 		test.Fatal(err)
 	}
@@ -115,7 +115,7 @@ func TestWorkspaceToolDefinitions(test *testing.T) {
 		test.Fatal(err)
 	}
 	for index, definition := range workspace {
-		if index >= 3 {
+		if index >= 4 {
 			if !reflect.DeepEqual(definition, base[index]) {
 				test.Fatal("unrelated tool changed")
 			}

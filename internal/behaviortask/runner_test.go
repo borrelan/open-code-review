@@ -19,6 +19,7 @@ import (
 	"github.com/alibaba/open-code-review/internal/llm"
 	"github.com/alibaba/open-code-review/internal/model"
 	"github.com/alibaba/open-code-review/internal/session"
+	"github.com/alibaba/open-code-review/internal/tool"
 )
 
 type fakeClient func(context.Context, llm.ChatRequest) (*llm.ChatResponse, error)
@@ -128,7 +129,11 @@ func TestRunnerSubmissionRepairAndArtifacts(test *testing.T) {
 	var requestKey string
 	client := fakeClient(func(ctx context.Context, request llm.ChatRequest) (*llm.ChatResponse, error) {
 		requests++
-		if len(request.Tools) != 6 {
+		expectedTools := 6
+		if tool.ASTSearchAvailable(input.RepoDir) {
+			expectedTools++
+		}
+		if len(request.Tools) != expectedTools {
 			test.Fatal("wrong tool set")
 		}
 		if requests == 1 {
@@ -203,10 +208,13 @@ func TestBudgetsCancellationAndProviderFailure(test *testing.T) {
 					return nil, context.Canceled
 				}
 				if requests == 1 {
+					if request.ToolChoice != "" {
+						test.Fatal("investigation unexpectedly constrained")
+					}
 					return response("context_read", `{"kind":"background","id":"missing"}`), nil
 				}
-				if len(request.Tools) != 1 || request.Tools[0].Function.Name != "submit_analysis" {
-					test.Fatal("grace advertised investigation tools")
+				if len(request.Tools) != 1 || request.Tools[0].Function.Name != "submit_analysis" || request.ToolChoice != "required" {
+					test.Fatal("final request must require submission")
 				}
 				if mode == "round_error" || mode == "token_error" {
 					return nil, errors.New("final request failed")
@@ -295,7 +303,7 @@ func TestRootAndMissingComparison(test *testing.T) {
 	input.Mode = "commit"
 	input.Resolution = diff.InputResolution{ResolvedHead: root, BaseIsEmpty: true}
 	input.Diffs = []model.Diff{{OldPath: "main.go", NewPath: "main.go", IsNew: true, Diff: "@@ -0,0 +1,1 @@\n+old value\n"}}
-	code, err := prepareCodeTools(context.Background(), input)
+	code, err := prepareCodeTools(context.Background(), input, nil)
 	if err != nil {
 		test.Fatal(err)
 	}
@@ -313,15 +321,15 @@ func TestRootAndMissingComparison(test *testing.T) {
 		test.Fatal(err)
 	}
 	input.Resolution.BaseIsEmpty = false
-	if _, err := prepareCodeTools(context.Background(), input); err == nil {
+	if _, err := prepareCodeTools(context.Background(), input, nil); err == nil {
 		test.Fatal("missing parent became empty tree")
 	}
 	input.Resolution = diff.InputResolution{ResolvedHead: strings.Repeat("f", 40), BaseIsEmpty: true}
-	if _, err := prepareCodeTools(context.Background(), input); err == nil {
+	if _, err := prepareCodeTools(context.Background(), input, nil); err == nil {
 		test.Fatal("missing revision accepted")
 	}
 	input.Resolution = diff.InputResolution{ResolvedHead: git(test, input.RepoDir, "rev-parse", "HEAD"), BaseIsEmpty: true}
-	if _, err := prepareCodeTools(context.Background(), input); err == nil {
+	if _, err := prepareCodeTools(context.Background(), input, nil); err == nil {
 		test.Fatal("nonroot accepted as empty tree")
 	}
 }

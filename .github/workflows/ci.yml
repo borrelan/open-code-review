@@ -23,7 +23,7 @@ concurrency:
 
 jobs:
   test:
-    runs-on: self-hosted
+    runs-on: ${{ github.repository == 'alibaba/open-code-review' && 'self-hosted' || 'ubuntu-latest' }}
     timeout-minutes: 15
     container:
       image: golang:1.26.12
@@ -127,6 +127,53 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  ast-search:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      OCR_REQUIRE_AST_GREP: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.26.12'
+          cache: true
+
+      - name: Install qualified AST search binary
+        run: |
+          npm install --prefix "$RUNNER_TEMP/ocr-ast-grep" --no-audit --no-fund @ast-grep/cli@0.39.5
+          echo "$RUNNER_TEMP/ocr-ast-grep/node_modules/.bin" >> "$GITHUB_PATH"
+
+      - name: Verify native AST search
+        run: |
+          ast-grep --version
+          make test PACKAGES='./internal/tool ./internal/behaviortask'
+
+  local-analysis:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.26.12'
+          cache: true
+
+      - name: Build isolated analysis image
+        run: docker build -t ocr-analysis:ci -f deploy/analysis/Dockerfile deploy/analysis
+
+      - name: Verify native analyzers feed review context
+        env:
+          OCR_REQUIRE_LOCAL_CHECKS: '1'
+          OCR_TEST_ANALYSIS_IMAGE: ocr-analysis:ci
+        run: make test PACKAGES='./cmd/opencodereview' TEST_FLAGS='-run ^TestNativeLocalEvidencePipeline$'
+
   publish-coverage:
     if: github.event_name == 'push' && github.repository == 'alibaba/open-code-review'
     needs: test
@@ -202,7 +249,7 @@ jobs:
           rm -f ./opencodereview.exe
 
   cross-compile:
-    runs-on: self-hosted
+    runs-on: ${{ github.repository == 'alibaba/open-code-review' && 'self-hosted' || 'ubuntu-latest' }}
     timeout-minutes: 10
     container:
       image: golang:1.26.12

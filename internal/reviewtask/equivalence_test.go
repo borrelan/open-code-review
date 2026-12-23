@@ -16,6 +16,7 @@ import (
 	"github.com/alibaba/open-code-review/internal/llm"
 	"github.com/alibaba/open-code-review/internal/model"
 	"github.com/alibaba/open-code-review/internal/session"
+	"github.com/alibaba/open-code-review/internal/session/sessiontest"
 	"github.com/alibaba/open-code-review/internal/tool"
 )
 
@@ -35,11 +36,9 @@ func TestReviewExecutionEquivalence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defaults, err := template.LoadDefault()
-	if err != nil {
-		t.Fatal(err)
-	}
-	definitions, err := toolsconfig.Resolve(entries, defaults.MainTask.Tools)
+	// These historical fixtures freeze execution with the tools available before
+	// extraction; current template bindings have their own admission tests.
+	definitions, err := toolsconfig.Resolve(entries, []string{"task_done", "code_comment", "code_search", "file_read", "file_read_diff", "file_find"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,7 +148,7 @@ func TestReviewExecutionEquivalence(t *testing.T) {
 					}
 					client.sessionKeys[index] = llm.SessionTaskKey("session", string(taskType), "sample.go")
 				}
-				records := deps.Session.GetOrCreateFileSession("sample.go").TaskRecords
+				records := sessiontest.Records(t, deps.Session, "sample.go")
 				for _, tasks := range records {
 					for _, record := range tasks {
 						record.Duration = 0

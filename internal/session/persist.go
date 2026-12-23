@@ -43,6 +43,7 @@ type jsonlWriter struct {
 	lockFile        *os.File
 	writer          *bufio.Writer
 	lastUUID        string // tracks chain of records via parentUuid
+	firstErr        error  // protected by mu; payloads are never retained on failure
 }
 
 // newJSONLWriter creates and opens a new JSONL writer for the given session.
@@ -154,14 +155,32 @@ func (jw *jsonlWriter) closeLockLocked() {
 	}
 }
 
+// rememberErrorLocked preserves the first delivery failure across later writes.
+func (jw *jsonlWriter) rememberErrorLocked(operation string, err error) {
+	if err != nil && jw.firstErr == nil {
+		jw.firstErr = fmt.Errorf("%s: %w", operation, err)
+	}
+}
+
+func (jw *jsonlWriter) flushLocked() {
+	if jw.writer != nil {
+		jw.rememberErrorLocked("flush session journal", jw.writer.Flush())
+	}
+}
+
 func (jw *jsonlWriter) writeRecordLocked(rec map[string]any) {
 	data, err := json.Marshal(rec)
 	if err != nil {
-		fmt.Printf("[ocr session] failed to marshal record: %v\n", err)
+		jw.rememberErrorLocked(fmt.Sprintf("marshal %s", rec["type"]), err)
 		return
 	}
-	jw.writer.Write(data)
-	jw.writer.WriteByte('\n')
+	if jw.writer != nil {
+		if _, err := jw.writer.Write(data); err != nil {
+			jw.rememberErrorLocked(fmt.Sprintf("write %s", rec["type"]), err)
+			return
+		}
+		jw.rememberErrorLocked(fmt.Sprintf("write %s newline", rec["type"]), jw.writer.WriteByte('\n'))
+	}
 }
 
 // WriteSessionStart writes the initial session_start record.
@@ -208,7 +227,7 @@ func (jw *jsonlWriter) WriteSessionStart(startTime time.Time) string {
 	// Flush now so a reader can see the run, and its metadata, before the
 	// first checkpoint. The buffer would otherwise hold this record through
 	// a long model request.
-	jw.writer.Flush()
+	jw.flushLocked()
 	jw.lastUUID = uuid
 	return uuid
 }
@@ -256,7 +275,7 @@ func (jw *jsonlWriter) writeReviewItemRecord(recordType, filePath, oldPath, newP
 	}
 	jw.writeRecordLocked(rec)
 	if jw.writer != nil {
-		jw.writer.Flush()
+		jw.flushLocked()
 	}
 	jw.lastUUID = uuid
 	return uuid
@@ -399,7 +418,7 @@ func (jw *jsonlWriter) WriteResumeLineage(l *ResumeLineage) string {
 	// disk when the first item completes, which is exactly the window where a run
 	// is most likely to die instead.
 	if jw.writer != nil {
-		jw.writer.Flush()
+		jw.flushLocked()
 	}
 	jw.lastUUID = uuid
 	return uuid
@@ -439,45 +458,22 @@ func (jw *jsonlWriter) WriteSessionEnd(duration time.Duration, filesReviewed []s
 	}
 	jw.lastUUID = uuid
 
-	// Marshal explicitly (not via writeRecordLocked) so a marshal failure on the
-	// final record is reported rather than swallowed.
-	data, err := json.Marshal(rec)
-	if err != nil {
-		if jw.writer != nil {
-			jw.writer.Flush()
-		}
-		if jw.file != nil {
-			jw.file.Close()
-		}
-		return fmt.Errorf("marshal session_end: %w", err)
-	}
-
-	var writeErr error
-	if jw.writer != nil {
-		if _, err := jw.writer.Write(data); err != nil {
-			writeErr = fmt.Errorf("write session_end: %w", err)
-		} else if err := jw.writer.WriteByte('\n'); err != nil {
-			writeErr = fmt.Errorf("write session_end: %w", err)
-		} else if err := jw.writer.Flush(); err != nil {
-			writeErr = fmt.Errorf("flush session_end: %w", err)
-		}
-	}
+	jw.writeRecordLocked(rec)
+	jw.flushLocked()
 	if jw.file != nil {
-		if err := jw.file.Close(); err != nil && writeErr == nil {
-			writeErr = fmt.Errorf("close session file: %w", err)
-		}
+		jw.rememberErrorLocked("close session file", jw.file.Close())
 	}
-	return writeErr
+	return jw.firstErr
 }
 
 func (jw *jsonlWriter) flushAndClose() {
 	jw.mu.Lock()
 	defer jw.mu.Unlock()
 	if jw.writer != nil {
-		jw.writer.Flush()
+		jw.flushLocked()
 	}
 	if jw.file != nil {
-		jw.file.Close()
+		jw.rememberErrorLocked("close session file", jw.file.Close())
 	}
 	jw.closeLockLocked()
 }

@@ -18,6 +18,7 @@ import (
 	"github.com/alibaba/open-code-review/internal/config/toolsconfig"
 	"github.com/alibaba/open-code-review/internal/llm"
 	"github.com/alibaba/open-code-review/internal/session"
+	"github.com/alibaba/open-code-review/internal/tool"
 )
 
 func TestComparisonToolsReachModelAndManifest(test *testing.T) {
@@ -307,6 +308,8 @@ func TestCommandsUseTaskToolBindings(test *testing.T) {
 			want := []string{"task_done", "code_comment", "code_search", "file_read", "file_read_diff", "file_find"}
 			if mode == "scan" {
 				want = []string{"task_done", "code_comment", "code_search", "file_read", "file_find"}
+			} else if tool.ASTSearchAvailable(repo) {
+				want = []string{"task_done", "code_comment", "code_search", "ast_search", "file_read", "file_read_diff", "file_find"}
 			}
 			mutex.Lock()
 			defer mutex.Unlock()
@@ -426,8 +429,8 @@ func TestLoadToolDefsFromTaskTemplates(test *testing.T) {
 		selection []string
 		want      []string
 	}{
-		{"review main", reviewTemplate.MainTask.Tools, []string{"task_done", "code_comment", "code_search", "file_read", "file_read_diff", "file_find"}},
-		{"review plan references", reviewTemplate.PlanTask.ToolReferences, []string{"code_search", "file_read", "file_read_diff", "file_find"}},
+		{"review main", reviewTemplate.MainTask.Tools, []string{"task_done", "code_comment", "code_search", "ast_search", "evidence_read", "file_read", "file_read_diff", "file_find"}},
+		{"review plan references", reviewTemplate.PlanTask.ToolReferences, []string{"code_search", "ast_search", "evidence_read", "file_read", "file_read_diff", "file_find"}},
 		{"review plan calls", reviewTemplate.PlanTask.Tools, nil},
 		{"scan main", scanTemplate.MainTask.Tools, []string{"task_done", "code_comment", "code_search", "file_read", "file_find"}},
 		{"scan plan calls", scanTemplate.PlanTask.Tools, nil},

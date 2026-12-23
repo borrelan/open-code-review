@@ -44,6 +44,14 @@ type reviewOptions struct {
 	outputPath              string
 	background              string
 	backgroundFile          string
+	evidencePath            string
+	collectEvidence         bool
+	analysisImage           string
+	checksProfile           string
+	policyRef               string
+	evidenceArtifacts       string
+	reuseEvidence           string
+	localEvidence           *reviewEvidence
 	provider                string
 	model                   string
 	concurrency             int
@@ -127,6 +135,11 @@ func init() {
 }
 
 func executeReviewContext(ctx context.Context, opts reviewOptions) (retErr error) {
+	if opts.collectEvidence {
+		if err := validateCollectionHost(opts.repoDir); err != nil {
+			return err
+		}
+	}
 	out, closeOut, err := resolveOutputWriter(opts.outputPath, opts.outputFormat)
 	if err != nil {
 		return err
@@ -169,6 +182,10 @@ func executeReviewContext(ctx context.Context, opts reviewOptions) (retErr error
 		return err
 	}
 	opts.background = bg
+	opts.localEvidence, err = loadReviewEvidence(ctx, cc, opts)
+	if err != nil {
+		return err
+	}
 
 	if opts.preview {
 		return runPreviewContext(ctx, cc, opts, out)
@@ -184,12 +201,14 @@ func executeReviewContext(ctx context.Context, opts reviewOptions) (retErr error
 	if err != nil {
 		return fmt.Errorf("MAIN_TASK.tools: %w", err)
 	}
+	mainToolDefs = availableReviewToolDefs(mainToolDefs, cc.RepoDir, opts.evidenceBundle())
 	var planToolDefs []llm.ToolDef
 	if plan := cc.Template.PlanTask; plan != nil {
 		planToolDefs, err = loadToolDefs(plan.ToolReferences)
 		if err != nil {
 			return fmt.Errorf("PLAN_TASK.tool_references: %w", err)
 		}
+		planToolDefs = availableReviewToolDefs(planToolDefs, cc.RepoDir, opts.evidenceBundle())
 	}
 	rt, err := loadLLMRuntime(cc.Template, llm.ResolveOptions{
 		Provider: opts.provider,
@@ -216,7 +235,7 @@ func executeReviewContext(ctx context.Context, opts reviewOptions) (retErr error
 		Model:    rt.Model,
 	}
 
-	codeTools, err := prepareReviewCodeTools(ctx, cc, opts, nil)
+	codeTools, err := prepareReviewCodeTools(ctx, cc, opts, opts.evidenceResolution())
 	if err != nil {
 		return fmt.Errorf("prepare code tools: %w", err)
 	}
@@ -240,6 +259,9 @@ func executeReviewContext(ctx context.Context, opts reviewOptions) (retErr error
 		return err
 	}
 	tools := buildToolRegistryWithCodeAccess(rt.Collector, codeTools.reader, codeTools.access)
+	if bundle := opts.evidenceBundle(); bundle != nil {
+		tools.Register(&tool.EvidenceReadProvider{Bundle: bundle})
+	}
 
 	var mcpClients []*mcp.Client
 	if snapshot == nil {
@@ -276,6 +298,7 @@ func executeReviewContext(ctx context.Context, opts reviewOptions) (retErr error
 		Provider:              rt.Provider,
 		EndpointSource:        rt.Source,
 		Background:            opts.background,
+		LocalEvidence:         opts.evidenceBundle(),
 		GitRunner:             cc.GitRunner,
 		Resume:                resumeState,
 		SealedInput:           codeTools.resolution,
@@ -490,15 +513,16 @@ func validateResumeIdentity(ctx context.Context, cc *commonContext, opts reviewO
 		return nil
 	}
 	args := agent.Args{
-		RepoDir:    cc.RepoDir,
-		From:       opts.from,
-		To:         opts.to,
-		Commit:     opts.commit,
-		ReviewMode: reviewModeFromOptions(opts),
-		Template:   *cc.Template,
-		SystemRule: cc.Resolver,
-		FileFilter: cc.FileFilter,
-		GitRunner:  cc.GitRunner,
+		RepoDir:       cc.RepoDir,
+		From:          opts.from,
+		To:            opts.to,
+		Commit:        opts.commit,
+		ReviewMode:    reviewModeFromOptions(opts),
+		Template:      *cc.Template,
+		SystemRule:    cc.Resolver,
+		FileFilter:    cc.FileFilter,
+		GitRunner:     cc.GitRunner,
+		LocalEvidence: opts.evidenceBundle(),
 	}
 	if setup != nil {
 		args.SealedInput, args.WorkspaceSnapshot = setup.resolution, setup.snapshot
@@ -639,6 +663,7 @@ func runPreviewContext(ctx context.Context, cc *commonContext, opts reviewOption
 	}
 	preview, err := agent.Preview(ctx, agent.Args{
 		WorkspaceSnapshot: snapshot,
+		SealedInput:       opts.evidenceResolution(),
 		RepoDir:           cc.RepoDir,
 		From:              opts.from,
 		To:                opts.to,
@@ -748,10 +773,13 @@ func buildToolRegistryWithCodeAccess(collector *tool.CommentCollector, fr *tool.
 	finder.Access = access
 	search := tool.NewCodeSearch(fr)
 	search.Access = access
+	astSearch := tool.NewASTSearch(fr)
+	astSearch.Access = access
 	reg.Register(reader)
 	reg.Register(finder)
 	reg.Register(tool.NewFileReadDiff(tool.DiffMap{}))
 	reg.Register(search)
+	reg.Register(astSearch)
 	reg.Register(&tool.CodeCommentProvider{Collector: collector})
 	return reg
 }

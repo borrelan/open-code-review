@@ -1,1 +1,1 @@
-Check JSON files for spelling errors in json-keys; ignore the content of json-values.
+Check JSON files for spelling errors in json-keys. Review behavior-changing values against their schema and consumers, including types, duplicate keys and incorrect mappings. Assess repeated entries together. Avoid spelling nits in arbitrary data.

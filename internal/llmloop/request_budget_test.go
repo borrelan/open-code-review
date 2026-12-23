@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -138,5 +139,90 @@ func TestCompressionBudgetRejectionPreservesFinalSubmission(t *testing.T) {
 				t.Fatalf("result=%+v error=%v calls=%d", result, err, calls)
 			}
 		})
+	}
+}
+
+func TestCachedPrefixUntilContextPressure(t *testing.T) {
+	body := strings.Repeat("source ", 10000)
+	for _, tc := range []struct {
+		name   string
+		limit  int
+		cached int64
+		want   string
+	}{
+		{"warm", 200000, 10000, body},
+		{"cold", 200000, 0, "receipt"},
+		{"pressure", CountMessagesTokens([]llm.Message{llm.NewToolResultMessage("old", body)}) * 3 / 2, 10000, "receipt"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := testTask()
+			task.MaxContextTokens = tc.limit
+			old := llm.NewToolResultMessage("old", body)
+			old.ToolReceipt = "receipt"
+			messages := append(taskMessages(), old)
+			calls := 0
+			client := taskClient(func(_ context.Context, req llm.ChatRequest) (*llm.ChatResponse, error) {
+				calls++
+				if calls == 1 {
+					resp := testTaskResponse("read_test_data", "{}")
+					resp.Usage = &llm.UsageInfo{CacheReadTokens: tc.cached}
+					return resp, nil
+				}
+				if calls != 2 || req.Messages[len(messages)-1].ExtractText() != tc.want {
+					t.Fatal("unexpected prefix substitution")
+				}
+				return testTaskResponse("submit_test_result", `{"value":42}`), nil
+			})
+			history := session.New(t.TempDir(), "main", "fake", session.SessionOptions{})
+			t.Cleanup(func() { _ = history.Finalize() })
+			result, err := NewRunner(Deps{LLMClient: client, Session: history}, task).Run(t.Context(), messages, "data")
+			if err != nil || !result.Completed || calls != 2 {
+				t.Fatalf("result=%+v error=%v calls=%d", result, err, calls)
+			}
+		})
+	}
+}
+
+func TestHistoryReceiptsPreserveLatestAndPairing(t *testing.T) {
+	body := strings.Repeat("evidence", 4500)
+	old := llm.NewToolResultMessage("one", body)
+	old.ToolReceipt = "first"
+	second := llm.NewToolResultMessage("two", body)
+	second.ToolReceipt = "second"
+	messages := []llm.Message{llm.NewTextMessage("user", "scope"), old, second, llm.NewToolResultMessage("error", "Error: unavailable")}
+	before := slices.Clone(messages)
+	if compactHistory(messages[:2])[1].ExtractText() != body {
+		t.Fatal("small history changed")
+	}
+	task := testTask()
+	task.MaxContextTokens = 200000
+	runner := NewRunner(Deps{}, task)
+	stop := runner.addNextMessage(t.Context(), "", []llm.ToolCall{{ID: "three"}}, llm.NativeTurn{}, "", []ToolCallResult{{ToolCallID: "three", Result: body, Receipt: "third"}}, &messages, "test", &compressionState{})
+	if stop != StopNone || len(messages) != 6 || messages[1].ToolCallID != "one" || messages[1].ExtractText() != "first" || messages[2].ExtractText() != "second" || messages[3].ExtractText() != "Error: unavailable" || messages[5].ExtractText() != body || before[1].ExtractText() != body {
+		t.Fatal("lost pairing, trace or current body")
+	}
+}
+
+func TestHistoryReceiptsWaitForPendingCompression(t *testing.T) {
+	msg := llm.NewToolResultMessage("read", strings.Repeat("source", 11000))
+	msg.ToolReceipt = "recover"
+	history := []llm.Message{msg}
+	job := &compressionJob{done: make(chan struct{})}
+	st := &compressionState{pendingJob: job}
+	st.compactHistory(&history)
+	if history[0].ExtractText() != msg.ExtractText() {
+		t.Fatal("altered pending snapshot")
+	}
+	go func() {
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		st.pendingJob = nil
+		close(job.done)
+	}()
+	st.compactHistory(&history)
+	<-job.done
+	st.compactHistory(&history)
+	if history[0].ExtractText() != "recover" {
+		t.Fatal("failed compression prevented recovery")
 	}
 }

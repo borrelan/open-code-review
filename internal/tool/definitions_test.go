@@ -18,6 +18,8 @@ func TestOfName(t *testing.T) {
 		{"file_find", FileFind},
 		{"file_read_diff", FileReadDiff},
 		{"code_search", CodeSearch},
+		{"ast_search", ASTSearch},
+		{"evidence_read", EvidenceRead},
 		{"task_done", TaskDone},
 		{"context_read", ContextRead},
 		{"submit_analysis", SubmitAnalysis},
@@ -92,7 +94,7 @@ func TestRegistry_GetAfterFreeze(t *testing.T) {
 }
 
 func TestIsReserved(t *testing.T) {
-	reserved := []string{"unknown", "task_done", "code_comment", "file_read", "file_find", "file_read_diff", "code_search"}
+	reserved := []string{"unknown", "task_done", "code_comment", "file_read", "file_find", "file_read_diff", "code_search", "ast_search", "evidence_read"}
 	for _, name := range reserved {
 		if !IsReserved(name) {
 			t.Errorf("IsReserved(%q) = false, want true", name)

@@ -20,6 +20,10 @@ func TestMarkdownValidation(test *testing.T) {
 	runner := newTestRunner(test, input, nil, nil)
 	observePair(test, runner)
 	runner.store.items = append(runner.store.items, Observation{ID: "obs-000003", ErrorClass: "unavailable"})
+	rejected := runner.validateAnalysis(Analysis{Markdown: "[[obs-001]] and [[obs-002]]"})
+	if rejected == nil || !strings.Contains(rejected.Error(), "[[obs-000001]]") || !strings.Contains(rejected.Error(), "[[obs-000002]]") || strings.Contains(rejected.Error(), "[[obs-000003]]") {
+		test.Fatalf("expected exact successful markers for correction, got %v", rejected)
+	}
 	for _, fixture := range []struct {
 		name     string
 		analysis Analysis

@@ -42,6 +42,10 @@ func CodeSearchNoMatches(usePerlRegexp bool) string {
 }
 
 func (p *CodeSearchProvider) Execute(ctx context.Context, args map[string]any) (string, error) {
+	return legacyReadResult(p.executeRead(ctx, args))
+}
+
+func (p *CodeSearchProvider) executeRead(ctx context.Context, args map[string]any) (string, error) {
 	return p.Access.execute(ctx, args, p.FileReader, func(reader *FileReader) (string, error) {
 		selected := *p
 		selected.FileReader = reader
@@ -56,7 +60,7 @@ func (p *CodeSearchProvider) execute(ctx context.Context, args map[string]any) (
 
 	patterns, err := NormalizeFilePatterns(args["file_patterns"])
 	if err != nil {
-		return "Error: " + err.Error(), nil
+		return invalidRead("Error: " + err.Error())
 	}
 	var pathspec []string
 	for _, s := range patterns {
@@ -64,16 +68,19 @@ func (p *CodeSearchProvider) execute(ctx context.Context, args map[string]any) (
 			continue
 		}
 		if hasTraversalPathComponent(s) {
-			return "Error: file_patterns must not contain ..", nil
+			return invalidRead("Error: file_patterns must not contain ..")
 		}
 		// Treat backslashes as separators so Windows pathspecs match.
 		pathspec = append(pathspec, strings.ReplaceAll(s, "\\", "/"))
 	}
 
 	if message := ValidateSearchText(searchText, usePerlRegexp); message != "" {
-		return message, nil
+		return invalidRead(message)
 	}
 
+	if p.FileReader.Mode != ModeEmpty && strings.HasPrefix(p.FileReader.Ref, "-") {
+		return invalidRead("Error: ref must not start with '-'")
+	}
 	result, err := p.gitGrep(ctx, searchText, caseSensitive, usePerlRegexp, pathspec)
 	if err != nil {
 		return "", err

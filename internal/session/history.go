@@ -86,21 +86,21 @@ type SessionHistory struct {
 	finalizeErr error
 }
 
-// FileSession represents the conversation records for a single file subtask.
+// FileSession owns request identities for a single file subtask, not historical payloads.
 type FileSession struct {
-	mu          sync.Mutex
-	FilePath    string
-	TaskRecords map[TaskType][]*TaskRecord
-	session     *SessionHistory // back-reference for JSONL persistence
+	mu            sync.Mutex
+	FilePath      string
+	requestCounts map[TaskType]int
+	session       *SessionHistory // back-reference for JSONL persistence
 }
 
-// TaskRecord captures a single LLM request-response cycle within a file subtask.
+// TaskRecord is a request-scoped persistence handle. The session never retains it.
+// Pending messages exist only for absent-API-usage estimation and are released
+// by SetResponse or SetError. Tool events may still be written afterward.
 type TaskRecord struct {
 	Type            TaskType
 	RequestNo       int           // sequential number within this task type
-	RequestMessages []llm.Message // messages sent to LLM
-	Response        *ResponseRecord
-	ToolResults     []ToolResultRecord
+	requestMessages []llm.Message // pending usage estimation only
 	Duration        time.Duration
 	Error           string
 	fileSession     *FileSession // back-reference for JSONL persistence
@@ -114,25 +114,6 @@ type TokenUsage struct {
 	CompletionTokens int `json:"completion_tokens"`
 	CacheReadTokens  int `json:"cache_read_tokens,omitempty"`
 	CacheWriteTokens int `json:"cache_write_tokens,omitempty"`
-}
-
-// ResponseRecord holds the parsed LLM response.
-type ResponseRecord struct {
-	Content          string
-	ToolCalls        []llm.ToolCall
-	Model            string
-	Usage            *TokenUsage
-	ReasoningContent string
-	Native           llm.NativeTurn
-}
-
-// ToolResultRecord records the result of a tool call executed after the LLM response.
-type ToolResultRecord struct {
-	ToolName  string
-	Arguments string
-	Result    string
-	OK        bool
-	Duration  time.Duration
 }
 
 // SessionOptions holds optional metadata for a new session.
@@ -280,9 +261,9 @@ func (sh *SessionHistory) GetOrCreateFileSession(filePath string) *FileSession {
 	fs, ok := sh.FileSessions[filePath]
 	if !ok {
 		fs = &FileSession{
-			FilePath:    filePath,
-			TaskRecords: make(map[TaskType][]*TaskRecord),
-			session:     sh,
+			FilePath:      filePath,
+			requestCounts: make(map[TaskType]int),
+			session:       sh,
 		}
 		sh.FileSessions[filePath] = fs
 	}
@@ -397,20 +378,19 @@ func (sh *SessionHistory) Finalize() error {
 	return sh.finalizeErr
 }
 
-// AppendTaskRecord adds a new task record to the file session for the given
-// file path and task type. It auto-assigns the RequestNo based on existing records
-// and writes an llm_request record to the JSONL stream.
+// AppendTaskRecord assigns a per-task request identity and writes its payload
+// synchronously to the journal. Only the caller owns the returned handle.
 func (fs *FileSession) AppendTaskRecord(taskType TaskType, messages []llm.Message) *TaskRecord {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 
+	fs.requestCounts[taskType]++
 	rec := &TaskRecord{
 		Type:            taskType,
-		RequestNo:       len(fs.TaskRecords[taskType]) + 1,
-		RequestMessages: copyMessages(messages),
+		RequestNo:       fs.requestCounts[taskType],
+		requestMessages: copyMessages(messages),
 		fileSession:     fs,
 	}
-	fs.TaskRecords[taskType] = append(fs.TaskRecords[taskType], rec)
 
 	if p := fs.session.persist; p != nil {
 		p.WriteLLMRequest(fs.FilePath, taskType, rec.RequestNo, copyMessagesForJSON(messages))
@@ -419,8 +399,8 @@ func (fs *FileSession) AppendTaskRecord(taskType TaskType, messages []llm.Messag
 	return rec
 }
 
-// copyMessages returns a deep copy of a messages slice so that future mutations
-// don't corrupt stored records.
+// copyMessages snapshots message and tool-call slices for pending usage
+// estimation. Content and native payloads retain their existing shared ownership.
 func copyMessages(msgs []llm.Message) []llm.Message {
 	cp := make([]llm.Message, len(msgs))
 	for i, m := range msgs {
@@ -455,20 +435,22 @@ func copyToolCalls(tcs []llm.ToolCall) []llm.ToolCall {
 // copyMessagesForJSON produces a JSON-friendly slice for persistence.
 func copyMessagesForJSON(msgs []llm.Message) any {
 	type msg struct {
-		Role          string         `json:"role"`
-		Content       any            `json:"content"`
-		ToolCallID    string         `json:"tool_call_id,omitempty"`
-		ToolCalls     []toolCallJSON `json:"tool_calls,omitempty"`
-		NativePayload any            `json:"native_payload,omitempty"`
+		Role             string         `json:"role"`
+		Content          any            `json:"content"`
+		ToolCallID       string         `json:"tool_call_id,omitempty"`
+		ToolCalls        []toolCallJSON `json:"tool_calls,omitempty"`
+		NativePayload    any            `json:"native_payload,omitempty"`
+		ReasoningContent string         `json:"reasoning_content,omitempty"`
 	}
 	out := make([]msg, 0, len(msgs))
 	for _, m := range msgs {
 		out = append(out, msg{
-			Role:          m.Role,
-			Content:       m.Content,
-			ToolCallID:    m.ToolCallID,
-			ToolCalls:     toolCallsForJSON(m.ToolCalls),
-			NativePayload: nativeTurnForJSON(m.Native),
+			Role:             m.Role,
+			Content:          m.Content,
+			ToolCallID:       m.ToolCallID,
+			ToolCalls:        toolCallsForJSON(m.ToolCalls),
+			NativePayload:    nativeTurnForJSON(m.Native),
+			ReasoningContent: m.ReasoningContent,
 		})
 	}
 	return out
@@ -502,7 +484,7 @@ func nativeTurnForJSON(n llm.NativeTurn) any {
 	return map[string]any{"family": n.Family, "payload": n.Payload}
 }
 
-// SetResponse records the LLM response in the most recent TaskRecord of the given type.
+// SetResponse persists the response and releases the pending request payload.
 // It uses actual token usage from the API response when available, falling back to
 // local estimation via tiktoken, and writes an llm_response record to the JSONL stream.
 func (tr *TaskRecord) SetResponse(resp *llm.ChatResponse, duration time.Duration) {
@@ -523,7 +505,7 @@ func (tr *TaskRecord) SetResponse(resp *llm.ChatResponse, duration time.Duration
 		cacheReadTokens = int(resp.Usage.CacheReadTokens)
 		cacheWriteTokens = int(resp.Usage.CacheWriteTokens)
 	} else {
-		for _, m := range tr.RequestMessages {
+		for _, m := range tr.requestMessages {
 			promptTokens += llm.CountTokens(m.ExtractText()) + m.EstimatedTokens()
 		}
 		completionTokens = llm.CountTokens(content)
@@ -536,14 +518,7 @@ func (tr *TaskRecord) SetResponse(resp *llm.ChatResponse, duration time.Duration
 		CacheWriteTokens: cacheWriteTokens,
 	}
 
-	tr.Response = &ResponseRecord{
-		Content:          content,
-		ToolCalls:        choice.Message.ToolCalls,
-		Model:            resp.Model,
-		Usage:            usage,
-		ReasoningContent: choice.Message.ReasoningContent,
-		Native:           resp.Native(),
-	}
+	tr.requestMessages = nil
 	tr.Duration = duration
 
 	if fs := tr.fileSession; fs != nil {
@@ -560,7 +535,7 @@ func (tr *TaskRecord) SetResponse(resp *llm.ChatResponse, duration time.Duration
 				}
 				toolCallsJSON = append(toolCallsJSON, entry)
 			}
-			p.WriteLLMResponse(fs.FilePath, tr.Type, content, choice.Message.ReasoningContent, toolCallsJSON, resp.Model, *usage, duration, nativeTurnForJSON(tr.Response.Native))
+			p.WriteLLMResponse(fs.FilePath, tr.Type, content, choice.Message.ReasoningContent, toolCallsJSON, resp.Model, *usage, duration, nativeTurnForJSON(resp.Native()))
 		}
 	}
 }
@@ -568,6 +543,7 @@ func (tr *TaskRecord) SetResponse(resp *llm.ChatResponse, duration time.Duration
 // SetError records an error for this task record, writes an llm_error entry to
 // the JSONL stream, and increments the session-level LLM failure counter.
 func (tr *TaskRecord) SetError(err error, duration time.Duration) {
+	tr.requestMessages = nil
 	tr.Error = err.Error()
 	tr.Duration = duration
 
@@ -584,8 +560,7 @@ func (sh *SessionHistory) LLMFailures() int64 {
 	return atomic.LoadInt64(&sh.llmFailures)
 }
 
-// AddToolResult appends a tool call result to this task record and writes a
-// tool_call record to the JSONL stream.
+// AddToolResult persists a tool result without retaining its payload.
 func (tr *TaskRecord) AddToolResult(toolName, arguments, result string) {
 	tr.addToolResult(toolName, arguments, result, true, 0)
 }
@@ -596,13 +571,6 @@ func (tr *TaskRecord) AddToolFailure(toolName, arguments, result string, duratio
 }
 
 func (tr *TaskRecord) addToolResult(toolName, arguments, result string, ok bool, duration time.Duration) {
-	tr.ToolResults = append(tr.ToolResults, ToolResultRecord{
-		ToolName:  toolName,
-		Arguments: arguments,
-		Result:    result,
-		OK:        ok,
-		Duration:  duration,
-	})
 
 	if fs := tr.fileSession; fs != nil {
 		if p := fs.session.persist; p != nil {

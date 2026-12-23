@@ -638,6 +638,24 @@ func TestManifestFlowGroupBudgetStopIsPartialWhenSomeFilesHaveComments(t *testin
 	}
 }
 
+func TestManifestScopedCommentsCannotSubstituteForAssessments(t *testing.T) {
+	diffs := []model.Diff{{OldPath: "a.go", NewPath: "a.go", Diff: "+a", Insertions: 1}}
+	base := newManifestFlowAgent(t, diffs, nil)
+	args := base.args
+	args.MainToolDefs = append(args.MainToolDefs, llm.ToolDef{Type: "function", Function: llm.FunctionDef{Name: "evidence_read"}})
+	args.CommentCollector.Add(model.LlmComment{Path: "a.go", Content: "provisional finding"})
+	a := New(args)
+	a.diffs = diffs
+	comments, err := a.dispatchSubtasks(t.Context())
+	if err != nil || len(comments) != 1 {
+		t.Fatalf("provisional comment missing: %v %v", comments, err)
+	}
+	manifest := finishManifestFlow(t, a)
+	if manifest.TerminalState != session.StateFailed || len(manifest.Coverage.Completed) != 0 || len(manifest.Coverage.Failed) != 1 {
+		t.Fatalf("unattested path received coverage: %+v", manifest.Coverage)
+	}
+}
+
 func TestManifestFlowResumeRecordsParentAndReusedItem(t *testing.T) {
 	diffs := []model.Diff{
 		{OldPath: "cached.go", NewPath: "cached.go", Diff: "+cached", Insertions: 1},

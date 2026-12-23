@@ -51,7 +51,7 @@ OCR разрешает правила через **четырёхуровнев�
 Три независимых поля:
 
 - `include` — необязательно. Glob-шаблоны, которые _обходят_ встроенные
-  стандартные шаблоны исключения (исключения тестовых файлов — см. ниже) **и
+  стандартные шаблоны исключения **и
   список разрешённых расширений**. Это не белый список: файлы, не совпавшие
   ни с одним шаблоном `include`, всё равно проходят проверки
   `unsupported_ext` и `default_path` и могут быть отревьюены.
@@ -62,12 +62,12 @@ OCR разрешает правила через **четырёхуровнев�
   отправляет модели для этого файла.
 
 `include` — это также способ сделать ревьюируемым расширение, которого нет во
-встроенном списке, — например, Markdown-документ с контрактом, который
+встроенном списке, — например, AsciiDoc-документ с контрактом, который
 меняется вместе с кодом:
 
 ```json
 {
-  "include": ["**/*.md"]
+  "include": ["**/*.adoc"]
 }
 ```
 
@@ -171,9 +171,7 @@ OCR использует [`bmatcuk/doublestar/v4`](https://pkg.go.dev/github.com
 5. **`unsupported_ext`** — Расширение файла есть в
    [списке разрешённых](https://github.com/alibaba/open-code-review/blob/main/internal/config/allowlist/supported_file_types.json)?
    Исключается, если нет.
-6. **`default_path`** — Путь совпадает со встроенным шаблоном исключения
-   тестовых файлов (`**/*_test.go`, `**/*.test.{js,jsx,ts,tsx,mts,cts}`,
-   `**/*_spec.rb`, …)? Исключается.
+6. **`default_path`** — Ревью по умолчанию охватывает изменения тестов и Markdown. Сканирование репозитория по-прежнему их пропускает. Генерируемые файлы и зависимости исключены.
 
 Файлы, прошедшие все шесть проверок, отправляются в LLM, если только сам diff
 не превышает 80% от `max_tokens`: `selectFiles` применяет этот предел после
@@ -204,48 +202,13 @@ OCR использует [`bmatcuk/doublestar/v4`](https://pkg.go.dev/github.com
 
 Встроенный список исключений (см.
 [`internal/config/allowlist/default_exclude_patterns.json`](https://github.com/alibaba/open-code-review/blob/main/internal/config/allowlist/default_exclude_patterns.json))
-охватывает тестовые файлы и фикстуры, снапшоты, сгенерированный код,
+охватывает фикстуры, снапшоты, сгенерированный код,
 зависимости, кеши и результаты сборки:
 
-- `**/*_test.go`
-- `**/src/test/java/**/*.java`
-- `**/src/test/**/*.{kt,kts}`
-- `**/*Test.fs`
-- `**/*.test.{js,jsx,ts,tsx,mts,cts}`
-- `**/*.spec.{js,jsx,ts,tsx,mts,cts}`
-- `**/__tests__/**`
-- `**/test/**/*_test.py`
-- `**/tests/**/*_test.py`
-- `**/*_test.py`
-- `**/test_*.py`
-- `**/*_spec.rb`
-- `**/spec/**/*_spec.rb`
-- `**/*Test.java`
-- `**/*Tests.java`
-- `**/*_test.rs`
-- `**/*_tests.rs`
-- `**/tests.rs`
-- `**/tests/**/*.rs`
 - `**/benches/**/*.rs`
-- `**/*_{test,tests,unittest,benchmark}.{c,cc,cpp,cxx}`
-- `**/{test,tests,unittests}/**/*.{c,h,cc,cpp,cxx,hpp,hxx}`
+- `**/*_benchmark.{c,cc,cpp,cxx}`
 - `**/{bench,benchmarks}/**/*.{c,h,cc,cpp,cxx,hpp,hxx}`
 - `**/oh_modules/**`
-- `**/*.test.ets`
-- `**/test/**/*.jl`
-- `**/test/**/*.hs`
-- `**/*Spec.hs`
-- `**/test/**/*.lhs`
-- `**/*Spec.lhs`
-- `**/tests/**/*.nim`
-- `**/tests/**/*.nu`
-- `**/test/**/*.nu`
-- `**/*_test.nu`
-- `**/test_*.nu`
-- `**/test-*.nu`
-- `**/tests/**/*.R`
-- `**/test/**/*.{clj,cljs,cljc}`
-- `**/*_test.{clj,cljs,cljc}`
 - `**/resources/public/js/compiled/**/*.{js,cljs,cljc,edn}`
 - `**/.cpcache/**`
 - `**/.shadow-cljs/**`
@@ -259,12 +222,6 @@ OCR использует [`bmatcuk/doublestar/v4`](https://pkg.go.dev/github.com
 - `**/*.pb.go`
 - `**/*.pb.cc`
 - `**/*.pb.h`
-- `**/*Test.swift`
-- `**/*Tests.swift`
-- `**/Tests/**/*.swift`
-- `**/tests/**/*.elm`
-- `**/test/**/*.zig`
-- `**/*_test.zig`
 - `**/kitex_gen/**/*.go`
 - `**/*.capnp.h`
 - `**/*.capnp.go`
@@ -272,18 +229,7 @@ OCR использует [`bmatcuk/doublestar/v4`](https://pkg.go.dev/github.com
 - `**/*_capnp.rs`
 - `**/*_capnp.py`
 - `**/build/**/*.move`
-- `**/tests/**/*.move`
-- `**/*_test.move`
-- `**/*_tests.move`
-- `**/test/**/*.ml`
-- `**/tb_*.{v,sv,vhd,vhdl}`
-- `**/*_tb.{v,sv,vhd,vhdl}`
 - `lib/**/*.sol`
-- `**/*.t.sol`
-- `**/test/**/*.sol`
-- `**/tests/**/*.sol`
-- `**/test/**/*.vy`
-- `**/tests/**/*.vy`
 - `**/node_modules/**`
 - `**/bower_components/**`
 - `**/.pnpm-store/**`
@@ -357,6 +303,7 @@ OCR использует [`bmatcuk/doublestar/v4`](https://pkg.go.dev/github.com
 
 | Шаблон                                          | Документ правила                                                                                 |
 | ----------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| `**/*.{md,markdown}` | `markdown.md` |
 | `**/*.properties`                               | `properties.md` — i18n / файлы конфигурации.                                                     |
 | `**/*{mapper,dao}*.xml`                         | `mapper_dao_xml.md` — MyBatis-стиль mapper SQL.                                                  |
 | `**/pom.xml`                                    | `pom_xml.md` — зависимости Maven.                                                                |
@@ -505,8 +452,7 @@ Rule:
 ```
 
 Когда задан `include`, файлы внутри `src/` остаются, даже если иначе они были
-бы отброшены встроенным стандартным шаблоном исключения (например, тестовым
-файлом). Файлы вне `src/` по-прежнему проходят обычные проверки ext /
+бы отброшены встроенным стандартным шаблоном исключения. Файлы вне `src/` по-прежнему проходят обычные проверки ext /
 default_path — `include` это обход, а не белый список.
 
 ### Переопределение для отдельного PR
