@@ -47,7 +47,7 @@ OCR은 **네 겹의 우선순위 사슬**로 규칙을 해석합니다. 파일 �
 
 서로 독립적인 필드 세 개가 있습니다.
 
-- `include` — 선택. 내장 기본 제외 패턴(아래에서 설명하는 테스트 파일 제외)과
+- `include` — 선택. 내장 기본 제외 패턴과
   **확장자 허용 목록**을 _건너뛰는_ glob 패턴입니다. 화이트리스트가 아닙니다. 어떤
   `include` 패턴에도 걸리지 않은 파일도 `unsupported_ext`와 `default_path` 검사를
   계속 거치며 리뷰될 수 있습니다.
@@ -57,11 +57,11 @@ OCR은 **네 겹의 우선순위 사슬**로 규칙을 해석합니다. 파일 �
   처음 일치하는 `path`가 그 파일을 리뷰할 때 OCR이 모델에 보낼 프롬프트를 정합니다.
 
 `include`는 내장 허용 목록에 없는 확장자를 리뷰 대상으로 만드는 방법이기도 합니다.
-예를 들어 코드와 함께 변경되는 Markdown 계약 문서가 그렇습니다:
+예를 들어 코드와 함께 변경되는 AsciiDoc 계약 문서가 그렇습니다:
 
 ```json
 {
-  "include": ["**/*.md"]
+  "include": ["**/*.adoc"]
 }
 ```
 
@@ -158,8 +158,7 @@ OCR은 [`bmatcuk/doublestar/v4`](https://pkg.go.dev/github.com/bmatcuk/doublesta
 5. **`unsupported_ext`** — 파일 확장자가
    [허용 목록](https://github.com/alibaba/open-code-review/blob/main/internal/config/allowlist/supported_file_types.json)에
    있는가? 없으면 제외.
-6. **`default_path`** — 경로가 내장 테스트 파일 제외 패턴(`**/*_test.go`,
-   `**/*.test.{js,jsx,ts,tsx,mts,cts}`, `**/*_spec.rb` 등)에 걸리는가? 그렇다면 제외.
+6. **`default_path`** — 변경된 테스트와 Markdown은 기본 리뷰 대상입니다. 저장소 스캔에서는 제외됩니다. 생성 파일과 의존성은 기본적으로 제외됩니다.
 
 여섯 관문을 모두 통과한 파일이 LLM으로 갑니다. 다만 diff만으로 `max_tokens`의
 80%를 넘으면 `selectFiles`가 관문 뒤에서 그 상한을 적용해 `too_large`로
@@ -188,47 +187,12 @@ OCR은 [`bmatcuk/doublestar/v4`](https://pkg.go.dev/github.com/bmatcuk/doublesta
 
 ### 기본 경로 제외 목록 {#default-path-exclusions}
 
-내장 제외 목록([`internal/config/allowlist/default_exclude_patterns.json`](https://github.com/alibaba/open-code-review/blob/main/internal/config/allowlist/default_exclude_patterns.json) 참고)에는 테스트 파일, 테스트 픽스처, 스냅샷, 생성된 코드, 종속성, 캐시, 빌드 결과물이 포함됩니다.
+내장 제외 목록([`internal/config/allowlist/default_exclude_patterns.json`](https://github.com/alibaba/open-code-review/blob/main/internal/config/allowlist/default_exclude_patterns.json) 참고)에는 테스트 픽스처, 스냅샷, 생성된 코드, 종속성, 캐시, 빌드 결과물이 포함됩니다.
 
-- `**/*_test.go`
-- `**/src/test/java/**/*.java`
-- `**/src/test/**/*.{kt,kts}`
-- `**/*Test.fs`
-- `**/*.test.{js,jsx,ts,tsx,mts,cts}`
-- `**/*.spec.{js,jsx,ts,tsx,mts,cts}`
-- `**/__tests__/**`
-- `**/test/**/*_test.py`
-- `**/tests/**/*_test.py`
-- `**/*_test.py`
-- `**/test_*.py`
-- `**/*_spec.rb`
-- `**/spec/**/*_spec.rb`
-- `**/*Test.java`
-- `**/*Tests.java`
-- `**/*_test.rs`
-- `**/*_tests.rs`
-- `**/tests.rs`
-- `**/tests/**/*.rs`
 - `**/benches/**/*.rs`
-- `**/*_{test,tests,unittest,benchmark}.{c,cc,cpp,cxx}`
-- `**/{test,tests,unittests}/**/*.{c,h,cc,cpp,cxx,hpp,hxx}`
+- `**/*_benchmark.{c,cc,cpp,cxx}`
 - `**/{bench,benchmarks}/**/*.{c,h,cc,cpp,cxx,hpp,hxx}`
 - `**/oh_modules/**`
-- `**/*.test.ets`
-- `**/test/**/*.jl`
-- `**/test/**/*.hs`
-- `**/*Spec.hs`
-- `**/test/**/*.lhs`
-- `**/*Spec.lhs`
-- `**/tests/**/*.nim`
-- `**/tests/**/*.nu`
-- `**/test/**/*.nu`
-- `**/*_test.nu`
-- `**/test_*.nu`
-- `**/test-*.nu`
-- `**/tests/**/*.R`
-- `**/test/**/*.{clj,cljs,cljc}`
-- `**/*_test.{clj,cljs,cljc}`
 - `**/resources/public/js/compiled/**/*.{js,cljs,cljc,edn}`
 - `**/.cpcache/**`
 - `**/.shadow-cljs/**`
@@ -242,12 +206,6 @@ OCR은 [`bmatcuk/doublestar/v4`](https://pkg.go.dev/github.com/bmatcuk/doublesta
 - `**/*.pb.go`
 - `**/*.pb.cc`
 - `**/*.pb.h`
-- `**/*Test.swift`
-- `**/*Tests.swift`
-- `**/Tests/**/*.swift`
-- `**/tests/**/*.elm`
-- `**/test/**/*.zig`
-- `**/*_test.zig`
 - `**/kitex_gen/**/*.go`
 - `**/*.capnp.h`
 - `**/*.capnp.go`
@@ -255,18 +213,7 @@ OCR은 [`bmatcuk/doublestar/v4`](https://pkg.go.dev/github.com/bmatcuk/doublesta
 - `**/*_capnp.rs`
 - `**/*_capnp.py`
 - `**/build/**/*.move`
-- `**/tests/**/*.move`
-- `**/*_test.move`
-- `**/*_tests.move`
-- `**/test/**/*.ml`
-- `**/tb_*.{v,sv,vhd,vhdl}`
-- `**/*_tb.{v,sv,vhd,vhdl}`
 - `lib/**/*.sol`
-- `**/*.t.sol`
-- `**/test/**/*.sol`
-- `**/tests/**/*.sol`
-- `**/test/**/*.vy`
-- `**/tests/**/*.vy`
 - `**/node_modules/**`
 - `**/bower_components/**`
 - `**/.pnpm-store/**`
@@ -336,6 +283,7 @@ OCR은 [`bmatcuk/doublestar/v4`](https://pkg.go.dev/github.com/bmatcuk/doublesta
 
 | 패턴                                            | 규칙 문서                                                                        |
 | ----------------------------------------------- | -------------------------------------------------------------------------------- |
+| `**/*.{md,markdown}` | `markdown.md` |
 | `**/*.properties`                               | `properties.md` — i18n / 설정 파일.                                              |
 | `**/*{mapper,dao}*.xml`                         | `mapper_dao_xml.md` — MyBatis 형식의 매퍼 SQL.                                   |
 | `**/pom.xml`                                    | `pom_xml.md` — Maven 의존성.                                                     |
@@ -480,8 +428,7 @@ Rule:
 }
 ```
 
-`include`를 지정하면 `src/` 안의 파일은 내장 기본 제외 패턴에 걸릴 파일(예: 테스트
-파일)이라도 남습니다. `src/` 밖의 파일은 평소대로 확장자와 기본 검사를 거칩니다.
+`include`를 지정하면 `src/` 안의 파일은 내장 기본 제외 패턴에 걸릴 파일이라도 남습니다. `src/` 밖의 파일은 평소대로 확장자와 기본 검사를 거칩니다.
 `include`는 건너뛰기이지 화이트리스트가 아닙니다.
 
 ### PR 단위 재정의 {#per-pr-override}

@@ -49,7 +49,7 @@ sempre há _alguma_ regra resolvida.
 Três campos independentes:
 
 - `include`: opcional. Padrões glob que _contornam_ os padrões de exclusão
-  embutidos (exclusões de arquivos de teste; veja abaixo) **e a
+  embutidos **e a
   lista de extensões permitidas**. Não é uma lista exclusiva: arquivos que não correspondem a nenhum
   padrão de `include` continuam passando pelas verificações `unsupported_ext` e
   `default_path` e ainda podem ser revisados.
@@ -60,12 +60,12 @@ Três campos independentes:
   prompt que o OCR envia ao modelo para aquele arquivo.
 
 `include` também é a forma de tornar revisável uma extensão fora da lista
-embutida, por exemplo um contrato em Markdown que muda junto com o
+embutida, por exemplo um contrato em AsciiDoc que muda junto com o
 código:
 
 ```json
 {
-  "include": ["**/*.md"]
+  "include": ["**/*.adoc"]
 }
 ```
 
@@ -171,11 +171,7 @@ Para cada diff, o OCR pergunta:
 5. **`unsupported_ext`**: a extensão do arquivo está na
    [lista de permissões](https://github.com/alibaba/open-code-review/blob/main/internal/config/allowlist/supported_file_types.json)?
    Excluído se não estiver.
-6. **`default_path`**: o caminho corresponde a um padrão de exclusão embutido?
-   Excluído. Eles cobrem arquivos de teste (`**/*_test.go`,
-   `**/*.test.{js,jsx,ts,tsx,mts,cts}`, `**/*_spec.rb`, …) e diretórios de dependências ou de
-   saída de build (`**/node_modules/**`, `**/vendor/**`,
-   `**/target/**`, …).
+6. **`default_path`** — A revisão inclui testes e Markdown alterados por padrão. A varredura do repositório ainda os ignora. Arquivos gerados e dependências ficam excluídos.
 
 Os arquivos que passam pelas seis etapas são enviados ao LLM, a menos que só o diff
 já passe de 80% de `max_tokens`: o `selectFiles` aplica esse teto
@@ -206,48 +202,13 @@ Os caminhos de segredos embutidos não são revisados (veja
 
 A lista de exclusão embutida (veja
 [`internal/config/allowlist/default_exclude_patterns.json`](https://github.com/alibaba/open-code-review/blob/main/internal/config/allowlist/default_exclude_patterns.json))
-abrange arquivos de teste, fixtures, snapshots, código gerado, dependências,
+abrange fixtures, snapshots, código gerado, dependências,
 caches e artefatos de build:
 
-- `**/*_test.go`
-- `**/src/test/java/**/*.java`
-- `**/src/test/**/*.{kt,kts}`
-- `**/*Test.fs`
-- `**/*.test.{js,jsx,ts,tsx,mts,cts}`
-- `**/*.spec.{js,jsx,ts,tsx,mts,cts}`
-- `**/__tests__/**`
-- `**/test/**/*_test.py`
-- `**/tests/**/*_test.py`
-- `**/*_test.py`
-- `**/test_*.py`
-- `**/*_spec.rb`
-- `**/spec/**/*_spec.rb`
-- `**/*Test.java`
-- `**/*Tests.java`
-- `**/*_test.rs`
-- `**/*_tests.rs`
-- `**/tests.rs`
-- `**/tests/**/*.rs`
 - `**/benches/**/*.rs`
-- `**/*_{test,tests,unittest,benchmark}.{c,cc,cpp,cxx}`
-- `**/{test,tests,unittests}/**/*.{c,h,cc,cpp,cxx,hpp,hxx}`
+- `**/*_benchmark.{c,cc,cpp,cxx}`
 - `**/{bench,benchmarks}/**/*.{c,h,cc,cpp,cxx,hpp,hxx}`
 - `**/oh_modules/**`
-- `**/*.test.ets`
-- `**/test/**/*.jl`
-- `**/test/**/*.hs`
-- `**/*Spec.hs`
-- `**/test/**/*.lhs`
-- `**/*Spec.lhs`
-- `**/tests/**/*.nim`
-- `**/tests/**/*.nu`
-- `**/test/**/*.nu`
-- `**/*_test.nu`
-- `**/test_*.nu`
-- `**/test-*.nu`
-- `**/tests/**/*.R`
-- `**/test/**/*.{clj,cljs,cljc}`
-- `**/*_test.{clj,cljs,cljc}`
 - `**/resources/public/js/compiled/**/*.{js,cljs,cljc,edn}`
 - `**/.cpcache/**`
 - `**/.shadow-cljs/**`
@@ -261,12 +222,6 @@ caches e artefatos de build:
 - `**/*.pb.go`
 - `**/*.pb.cc`
 - `**/*.pb.h`
-- `**/*Test.swift`
-- `**/*Tests.swift`
-- `**/Tests/**/*.swift`
-- `**/tests/**/*.elm`
-- `**/test/**/*.zig`
-- `**/*_test.zig`
 - `**/kitex_gen/**/*.go`
 - `**/*.capnp.h`
 - `**/*.capnp.go`
@@ -274,18 +229,7 @@ caches e artefatos de build:
 - `**/*_capnp.rs`
 - `**/*_capnp.py`
 - `**/build/**/*.move`
-- `**/tests/**/*.move`
-- `**/*_test.move`
-- `**/*_tests.move`
-- `**/test/**/*.ml`
-- `**/tb_*.{v,sv,vhd,vhdl}`
-- `**/*_tb.{v,sv,vhd,vhdl}`
 - `lib/**/*.sol`
-- `**/*.t.sol`
-- `**/test/**/*.sol`
-- `**/tests/**/*.sol`
-- `**/test/**/*.vy`
-- `**/tests/**/*.vy`
 - `**/node_modules/**`
 - `**/bower_components/**`
 - `**/.pnpm-store/**`
@@ -359,6 +303,7 @@ relativa de correspondência:
 
 | Padrão                                          | Documento de regras                                                                                   |
 | ----------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| `**/*.{md,markdown}` | `markdown.md` |
 | `**/*.properties`                               | `properties.md`: arquivos de i18n / configuração.                                                     |
 | `**/*{mapper,dao}*.xml`                         | `mapper_dao_xml.md`: SQL de mappers no estilo MyBatis.                                                |
 | `**/pom.xml`                                    | `pom_xml.md`: dependências do Maven.                                                                  |
@@ -506,7 +451,7 @@ Salve como `<repo>/.opencodereview/rule.json` e faça commit:
 ```
 
 Com `include` definido, os arquivos dentro de `src/` são mantidos mesmo que, de outra forma,
-fossem descartados por um padrão de exclusão embutido (por exemplo, um arquivo de teste).
+fossem descartados por um padrão de exclusão embutido.
 Os arquivos fora de `src/` continuam passando pelas verificações normais de extensão / padrão;
 `include` é um atalho, e não uma lista exclusiva.
 

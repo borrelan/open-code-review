@@ -269,7 +269,7 @@ func TestResolve_FallbackToDefault(t *testing.T) {
 	}
 
 	paths := []string{
-		"readme.md",
+		"readme.txt",
 		"docs/architecture.txt",
 		"Makefile",
 	}
@@ -387,7 +387,7 @@ func TestNewResolver_ProjectFileMissing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewResolver should not fail when project rule is missing: %v", err)
 	}
-	got := resolver.Resolve("readme.md")
+	got := resolver.Resolve("readme.txt")
 	if got == "" {
 		t.Errorf("expected non-empty default rule")
 	}
@@ -497,7 +497,7 @@ func TestNewResolver_CustomRuleOverridesDefault(t *testing.T) {
 		t.Errorf("expected custom-go-rule, got %q", got)
 	}
 	// --rule not matched → falls through to system default
-	got = resolver.Resolve("readme.md")
+	got = resolver.Resolve("readme.txt")
 	if !strings.Contains(got, "Correctness") {
 		t.Errorf("expected system default rule, got %q", truncate(got, 80))
 	}
@@ -763,7 +763,7 @@ func TestNewResolver_CustomOverridesProject(t *testing.T) {
 		{"force-api/src/foo.java", "custom-java-rule"}, // --rule wins (highest priority)
 		{"other/src/bar.java", "custom-java-rule"},     // --rule wins
 		{"main.go", "project-go-rule"},                 // --rule misses → project wins
-		{"readme.md", "Correctness"},                   // all miss → system default
+		{"readme.txt", "Correctness"},                  // all miss → system default
 	}
 	for _, tt := range tests {
 		t.Run(tt.path, func(t *testing.T) {
@@ -1013,7 +1013,7 @@ func TestResolveDetail_SystemDefault(t *testing.T) {
 	}
 	dr := resolver.(DetailResolver)
 
-	detail := dr.ResolveDetail("readme.md")
+	detail := dr.ResolveDetail("readme.txt")
 	if detail.Source != "system" {
 		t.Errorf("expected source 'system', got %q", detail.Source)
 	}
@@ -2425,5 +2425,17 @@ func TestBuildFileFilter_WarnsOnlySelectedLayer(t *testing.T) {
 	)
 	if buf.Len() != 0 {
 		t.Errorf("inert layer should not be warned, got %q", buf.String())
+	}
+}
+
+func TestMarkdownEvidenceBoundary(t *testing.T) {
+	r, err := LoadDefault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, phrase := range []string{"local link targets", "unavailable submodule", "design documents alone", "never execute"} {
+		if !strings.Contains(r.Resolve("guide.md"), phrase) {
+			t.Errorf("missing Markdown guidance: %q", phrase)
+		}
 	}
 }

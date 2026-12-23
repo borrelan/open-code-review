@@ -197,6 +197,11 @@ func TestWhyExcluded_AllBranches(t *testing.T) {
 			want:   model.ExcludeUserRule,
 		},
 		{
+			name: "Markdown remains outside repository scans",
+			item: model.ScanItem{Path: "docs/README.md"},
+			want: model.ExcludeExtension,
+		},
+		{
 			name: "unsupported extension",
 			item: model.ScanItem{Path: "data.xyz123"},
 			want: model.ExcludeExtension,

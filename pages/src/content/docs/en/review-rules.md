@@ -49,7 +49,7 @@ is always _some_ rule resolved.
 Three independent fields:
 
 - `include` — optional. Glob patterns that _bypass_ built-in default
-  exclude patterns (test-file exclusions — see below) **and the
+  exclude patterns **and the
   extension allowlist**. It is not a whitelist: files not matching any
   `include` pattern still proceed through the `unsupported_ext` and
   `default_path` checks and may still be reviewed.
@@ -60,12 +60,12 @@ Three independent fields:
   prompt OCR sends to the model for that file.
 
 `include` is also how an extension outside the built-in allowlist becomes
-reviewable — for example a Markdown contract that changes together with its
+reviewable — for example an AsciiDoc contract that changes together with its
 code:
 
 ```json
 {
-  "include": ["**/*.md"]
+  "include": ["**/*.adoc"]
 }
 ```
 
@@ -170,12 +170,8 @@ For each diff, OCR asks:
    and `default_path` gates below).
 5. **`unsupported_ext`** — Is the file extension in the
    [allowlist](https://github.com/alibaba/open-code-review/blob/main/internal/config/allowlist/supported_file_types.json)?
-   Excluded if not.
-6. **`default_path`** — Does the path match a built-in exclude pattern?
-   Excluded. These cover test files (`**/*_test.go`,
-   `**/*.test.{js,jsx,ts,tsx,mts,cts}`, `**/*_spec.rb`, …) and dependency or
-   build-output directories (`**/node_modules/**`, `**/vendor/**`,
-   `**/target/**`, …).
+   Diff reviews also accept `.md` and `.markdown`. Other unlisted extensions are excluded.
+6. **`default_path`** — Review changed tests and Markdown by default. Repository scans still omit them. Shared exclusions include fixtures, generated files and dependencies.
 
 Files that survive all six gates are sent to the LLM, unless the diff
 alone exceeds 80% of `max_tokens`: `selectFiles` applies that ceiling
@@ -206,48 +202,13 @@ The built-in secret paths are not reviewed (see
 
 The built-in exclude list (see
 [`internal/config/allowlist/default_exclude_patterns.json`](https://github.com/alibaba/open-code-review/blob/main/internal/config/allowlist/default_exclude_patterns.json))
-covers test files, fixtures, snapshots, generated code, dependencies,
+covers fixtures, snapshots, generated code, dependencies,
 caches, and build outputs:
 
-- `**/*_test.go`
-- `**/src/test/java/**/*.java`
-- `**/src/test/**/*.{kt,kts}`
-- `**/*Test.fs`
-- `**/*.test.{js,jsx,ts,tsx,mts,cts}`
-- `**/*.spec.{js,jsx,ts,tsx,mts,cts}`
-- `**/__tests__/**`
-- `**/test/**/*_test.py`
-- `**/tests/**/*_test.py`
-- `**/*_test.py`
-- `**/test_*.py`
-- `**/*_spec.rb`
-- `**/spec/**/*_spec.rb`
-- `**/*Test.java`
-- `**/*Tests.java`
-- `**/*_test.rs`
-- `**/*_tests.rs`
-- `**/tests.rs`
-- `**/tests/**/*.rs`
 - `**/benches/**/*.rs`
-- `**/*_{test,tests,unittest,benchmark}.{c,cc,cpp,cxx}`
-- `**/{test,tests,unittests}/**/*.{c,h,cc,cpp,cxx,hpp,hxx}`
+- `**/*_benchmark.{c,cc,cpp,cxx}`
 - `**/{bench,benchmarks}/**/*.{c,h,cc,cpp,cxx,hpp,hxx}`
 - `**/oh_modules/**`
-- `**/*.test.ets`
-- `**/test/**/*.jl`
-- `**/test/**/*.hs`
-- `**/*Spec.hs`
-- `**/test/**/*.lhs`
-- `**/*Spec.lhs`
-- `**/tests/**/*.nim`
-- `**/tests/**/*.nu`
-- `**/test/**/*.nu`
-- `**/*_test.nu`
-- `**/test_*.nu`
-- `**/test-*.nu`
-- `**/tests/**/*.R`
-- `**/test/**/*.{clj,cljs,cljc}`
-- `**/*_test.{clj,cljs,cljc}`
 - `**/resources/public/js/compiled/**/*.{js,cljs,cljc,edn}`
 - `**/.cpcache/**`
 - `**/.shadow-cljs/**`
@@ -261,12 +222,6 @@ caches, and build outputs:
 - `**/*.pb.go`
 - `**/*.pb.cc`
 - `**/*.pb.h`
-- `**/*Test.swift`
-- `**/*Tests.swift`
-- `**/Tests/**/*.swift`
-- `**/tests/**/*.elm`
-- `**/test/**/*.zig`
-- `**/*_test.zig`
 - `**/kitex_gen/**/*.go`
 - `**/*.capnp.h`
 - `**/*.capnp.go`
@@ -274,18 +229,7 @@ caches, and build outputs:
 - `**/*_capnp.rs`
 - `**/*_capnp.py`
 - `**/build/**/*.move`
-- `**/tests/**/*.move`
-- `**/*_test.move`
-- `**/*_tests.move`
-- `**/test/**/*.ml`
-- `**/tb_*.{v,sv,vhd,vhdl}`
-- `**/*_tb.{v,sv,vhd,vhdl}`
 - `lib/**/*.sol`
-- `**/*.t.sol`
-- `**/test/**/*.sol`
-- `**/tests/**/*.sol`
-- `**/test/**/*.vy`
-- `**/tests/**/*.vy`
 - `**/node_modules/**`
 - `**/bower_components/**`
 - `**/.pnpm-store/**`
@@ -359,6 +303,7 @@ matching order:
 
 | Pattern                                         | Rule doc                                                                                              |
 | ----------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| `**/*.{md,markdown}` | `markdown.md` |
 | `**/*.properties`                               | `properties.md` — i18n / configuration files.                                                         |
 | `**/*{mapper,dao}*.xml`                         | `mapper_dao_xml.md` — MyBatis-style mapper SQL.                                                       |
 | `**/pom.xml`                                    | `pom_xml.md` — Maven dependencies.                                                                    |
@@ -506,7 +451,7 @@ Save as `<repo>/.opencodereview/rule.json` and commit:
 ```
 
 With `include` set, files inside `src/` are kept even if they'd otherwise
-be dropped by a built-in default exclude pattern (e.g., a test file).
+be dropped by a built-in default exclude pattern.
 Files outside `src/` still go through the normal ext / default checks —
 `include` is a bypass, not a whitelist.
 

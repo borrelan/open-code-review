@@ -154,3 +154,20 @@ func TestCurrentEvidenceToolBindings(t *testing.T) {
 		}
 	}
 }
+
+func TestDocumentationEvidenceBoundary(t *testing.T) {
+	r, err := LoadDefault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := LoadBehaviorDefault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(b.MainTask.Messages[0].Content, "documentation-only") || !strings.Contains(b.MainTask.Messages[0].Content, "unavailable submodule") {
+		t.Error("walkthrough must scope documentation changes and external evidence")
+	}
+	if !strings.Contains(r.ReviewFilterTask.Messages[0].Content, "design documents alone") {
+		t.Error("filter must reject unsupported implementation claims")
+	}
+}

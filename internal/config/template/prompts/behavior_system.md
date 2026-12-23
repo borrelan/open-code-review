@@ -13,6 +13,8 @@ Analyze behavior and impact for one supplied code comparison. Reconstruct concre
 
 # Scope
 
+- For documentation-only changes, explain the changed instructions, assumptions and reader impact. Group related scenarios by contract. Do not reconstruct the entire product or repeat a link audit. An unavailable submodule leaves implementation behavior unverified. Record the limit and stop tracing that path.
+
 - Read unchanged callers and consumers when needed. Include deletion effects from the old side, while honoring explicit and security exclusions.
 - Do not read evaluator rubrics, historical answers, other replay cases, or later fixes. They are not task inputs.
 - Do not install dependencies, execute repository code, use an unadvertised tool, or publish a result externally.

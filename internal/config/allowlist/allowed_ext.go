@@ -7,7 +7,7 @@
 //
 // # The default_exclude_patterns.json format
 //
-// The file holds a JSON array of strings, each one a glob exclude pattern.
+// The shared file and scan_exclude_patterns.json each hold a JSON array of strings, each one a glob exclude pattern.
 // Supported wildcard syntax (as implemented by the doublestar library):
 //
 //	"*"        matches any character within a single path segment (never crosses /)
@@ -42,12 +42,16 @@ var defaultData []byte
 //go:embed default_exclude_patterns.json
 var excludeData []byte
 
+//go:embed scan_exclude_patterns.json
+var scanData []byte
+
 var (
 	supported map[string]bool
 	initOnce  sync.Once
 )
 
 var (
+	reviewPatterns  []string
 	excludePatterns []string // raw patterns from JSON (may contain {a,b} syntax)
 	excludeOnce     sync.Once
 )
@@ -64,12 +68,20 @@ func initMap() {
 }
 
 func initExclude() {
-	if err := json.Unmarshal(excludeData, &excludePatterns); err != nil {
+	if err := json.Unmarshal(excludeData, &reviewPatterns); err != nil {
 		panic("allowedext: failed to parse default_exclude_patterns.json: " + err.Error())
 	}
+	if err := json.Unmarshal(scanData, &excludePatterns); err != nil {
+		panic("allowedext: failed to parse scan_exclude_patterns.json: " + err.Error())
+	}
+	for i, p := range reviewPatterns {
+		reviewPatterns[i] = strings.ToLower(p)
+	}
+
 	for i, p := range excludePatterns {
 		excludePatterns[i] = strings.ToLower(p)
 	}
+	excludePatterns = append(excludePatterns, reviewPatterns...)
 }
 
 // IsAllowedExt returns true when the given file extension is in the supported types list.
@@ -79,19 +91,27 @@ func IsAllowedExt(ext string) bool {
 	return supported[strings.ToLower(ext)]
 }
 
-// IsExcludedPath returns true when the given file path matches any default exclude pattern.
-// Patterns support ** (recursive directory matching), * (single-segment wildcard),
-// and {a,b,c} brace expansion. The check is case-insensitive.
-//
-// Example patterns and their behavior:
-//
-//	"**/*_test.go"       matches "foo_test.go", "pkg/bar_test.go", "a/b/c_test.go"
-//	"*_test.go"          matches "foo_test.go" only (no directory traversal)
-//	"**/*.test.{js,ts}"  matches "src/app.test.js", "lib/util.test.ts"
+// IsScanExt keeps repository-wide scans focused on code.
+func IsScanExt(ext string) bool {
+	return IsAllowedExt(ext) && !strings.EqualFold(ext, ".md") && !strings.EqualFold(ext, ".markdown")
+}
+
+// IsReviewExcludedPath keeps changed tests in diff reviews while applying
+// the shared generated, fixture, dependency and build path exclusions.
+func IsReviewExcludedPath(path string) bool {
+	excludeOnce.Do(initExclude)
+	return matchesPath(path, reviewPatterns)
+}
+
+// IsExcludedPath also excludes tests for repository-wide scans.
 func IsExcludedPath(path string) bool {
 	excludeOnce.Do(initExclude)
+	return matchesPath(path, excludePatterns)
+}
+
+func matchesPath(path string, patterns []string) bool {
 	lowerPath := strings.ToLower(path)
-	for _, pattern := range excludePatterns {
+	for _, pattern := range patterns {
 		if matched, _ := doublestar.Match(pattern, lowerPath); matched {
 			return true
 		}
