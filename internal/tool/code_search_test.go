@@ -1100,24 +1100,24 @@ func TestLiteralRuneBoundaries(t *testing.T) {
 		{"\u754c", "\u754c"},
 	} {
 		line := pad + "x" + tc.hit + "y" + pad
-		got := searchSnippet(line, tc.query, len(pad)+1, false)
+		got := searchSnippet(line, tc.query, len(pad)+1, false, maxSearchRowBytes)
 		if len(got) > 512 || len(got) < 508 || !utf8.ValidString(got) || !strings.Contains(got, tc.hit) || !strings.Contains(line, got) {
 			t.Errorf("invalid window for %q: %q", tc.query, got)
 		}
 	}
 	wideHit := strings.Repeat("\u212a", 256)
-	got := searchSnippet(pad+wideHit+pad, strings.Repeat("k", 256), len(pad), false)
+	got := searchSnippet(pad+wideHit+pad, strings.Repeat("k", 256), len(pad), false, maxSearchRowBytes)
 	if got != wideHit[:510] {
 		t.Fatalf("a folded match larger than 512 bytes must stop at a rune boundary: %q", got)
 	}
-	if got := searchSnippet("hit"+strings.Repeat("\x80", 600), "hit", 0, false); got != "hit" {
+	if got := searchSnippet("hit"+strings.Repeat("\x80", 600), "hit", 0, false, maxSearchRowBytes); got != "hit" {
 		t.Fatalf("invalid trailing bytes removed part of the match: %q", got)
 	}
 	query := strings.Repeat("k", 100)
 	hit := strings.Repeat("\u212a", 100)
 	context := strings.Repeat("x", 128)
 	for _, line := range []string{hit + context, context + hit} {
-		if got := searchSnippet(line, query, strings.Index(line, hit), false); got != line {
+		if got := searchSnippet(line, query, strings.Index(line, hit), false, maxSearchRowBytes); got != line {
 			t.Errorf("unnecessarily shortened edge match to %d of %d bytes", len(got), len(line))
 		}
 	}
@@ -1162,6 +1162,33 @@ func TestCodeSearchExcerptsWithCRLFAndGitColumns(t *testing.T) {
 		result, err := search.Execute(t.Context(), map[string]any{"search_text": tc.query})
 		if err != nil || !strings.Contains(result, tc.want) {
 			t.Fatalf("search for %q: got %q, %v, want row %q", tc.query, result, err, tc.want)
+		}
+	}
+}
+
+func TestBroadSearchRetainsLocationsAndFocusedDetail(t *testing.T) {
+	dir := setupTestRepo(t)
+	pad := strings.Repeat("\u754c", 60)
+	line := pad + "needle" + pad + "\n"
+	for i := range 10 {
+		writeTestFile(t, dir, fmt.Sprintf("part%d.txt", i), strings.Repeat(line, 10))
+	}
+	p := NewCodeSearch(&FileReader{RepoDir: dir, Mode: ModeWorkspace})
+	for _, regex := range []bool{false, true} {
+		args := map[string]any{"search_text": "needle", "use_perl_regexp": regex}
+		got, err := p.Execute(t.Context(), args)
+		if err != nil || len(got) > 9000 || !utf8.ValidString(got) || strings.Count(got, "needle") != 100 || strings.Count(got, SearchExcerptHint) != 1 {
+			t.Fatalf("broad search bytes=%d hits=%d err=%v", len(got), strings.Count(got, "needle"), err)
+		}
+		for i := range 10 {
+			if !strings.Contains(got, fmt.Sprintf("File: part%d.txt\nMatch lines: 10\n", i)) || strings.Count(got, fmt.Sprintf("\n%d|", i+1)) != 10 {
+				t.Fatal("lost search location")
+			}
+		}
+		args["file_patterns"] = []any{"part0.txt"}
+		got, err = p.Execute(t.Context(), args)
+		if err != nil || strings.Count(got, line) != 10 || strings.Contains(got, SearchExcerptHint) {
+			t.Fatalf("focused result unavailable: %v", err)
 		}
 	}
 }

@@ -21,7 +21,7 @@ const (
 	gitGrepTimeout       = 10 * time.Second
 	maxLiteralQueryBytes = 256
 	maxSearchRowBytes    = 512
-	SearchExcerptHint    = "Matching lines over 512 bytes show only a window around the first match. To see another part of a long line, search for text there."
+	SearchExcerptHint    = "Some rows show only a window around the first match. Narrow the search scope or read the numbered lines for context."
 )
 
 // CodeSearchProvider performs text search across the repository using git grep.
@@ -234,9 +234,9 @@ func (p *CodeSearchProvider) gitGrep(ctx context.Context, searchText string, cas
 	lines := strings.Split(strings.TrimRight(outStr, "\n"), "\n")
 
 	type match struct {
-		lineNum   int
-		content   string
-		excerpted bool
+		lineNum int
+		content string
+		first   int
 	}
 	fileMatches := make(map[string][]match)
 	var fileOrder []string
@@ -250,7 +250,7 @@ func (p *CodeSearchProvider) gitGrep(ctx context.Context, searchText string, cas
 		offset = 1
 	}
 
-	matchCount := 0
+	matchCount, rowBytes := 0, 0
 	truncated := false
 	matchedFiles := make(map[string]bool)
 	for _, line := range lines {
@@ -278,12 +278,12 @@ func (p *CodeSearchProvider) gitGrep(ctx context.Context, searchText string, cas
 		if err != nil || column < 1 || column-1 > len(text) {
 			continue
 		}
-		snippet := searchSnippet(text, searchText, column-1, usePerlRegexp)
+		rowBytes += min(len(text), maxSearchRowBytes)
 		if !seen[fname] {
 			seen[fname] = true
 			fileOrder = append(fileOrder, fname)
 		}
-		fileMatches[fname] = append(fileMatches[fname], match{lineNum: ln, content: snippet, excerpted: len(snippet) < len(text)})
+		fileMatches[fname] = append(fileMatches[fname], match{lineNum: ln, content: text, first: column - 1})
 		matchCount++
 	}
 
@@ -292,13 +292,20 @@ func (p *CodeSearchProvider) gitGrep(ctx context.Context, searchText string, cas
 		sb.WriteString(fmt.Sprintf("Note: Showing the first %d matches across %d matching files. Some files are partially shown or omitted entirely. Narrow file_patterns to see the rest.\n", gitGrepMaxCount, len(matchedFiles)))
 	}
 
+	// Share excerpt space across broad searches without losing locations.
+	const targetBytes = 4096
+	window := maxSearchRowBytes
+	if rowBytes > targetBytes {
+		window = max(64, targetBytes/matchCount)
+	}
 	var hintShown bool
 	for _, path := range fileOrder {
 		matches := fileMatches[path]
 		sb.WriteString(fmt.Sprintf("File: %s\nMatch lines: %d\n", path, len(matches)))
 		for _, m := range matches {
-			fmt.Fprintf(&sb, "%d|%s\n", m.lineNum, m.content)
-			if m.excerpted && !hintShown {
+			snippet := searchSnippet(m.content, searchText, m.first, usePerlRegexp, window)
+			fmt.Fprintf(&sb, "%d|%s\n", m.lineNum, snippet)
+			if len(snippet) < len(m.content) && !hintShown {
 				fmt.Fprintln(&sb, "Note:", SearchExcerptHint)
 				hintShown = true
 			}
@@ -313,8 +320,8 @@ func (p *CodeSearchProvider) gitGrep(ctx context.Context, searchText string, cas
 	return sb.String(), nil
 }
 
-func searchSnippet(line, query string, first int, usePerlRegexp bool) string {
-	if len(line) <= maxSearchRowBytes {
+func searchSnippet(line, query string, first int, usePerlRegexp bool, window int) string {
+	if len(line) <= window {
 		return line
 	}
 	width := 0
@@ -324,12 +331,13 @@ func searchSnippet(line, query string, first int, usePerlRegexp bool) string {
 			width += size
 		}
 	}
-	available := max(0, maxSearchRowBytes-width)
+	window = min(maxSearchRowBytes, max(window, width))
+	available := max(0, window-width)
 	start := max(0, first-available/2)
 	for start < first && !utf8.RuneStart(line[start]) {
 		start++
 	}
-	end := min(len(line), first+min(width, maxSearchRowBytes)+(available+1)/2)
+	end := min(len(line), first+min(width, window)+(available+1)/2)
 	matchEnd := first + width
 	for end < len(line) && end > first && end != matchEnd && !utf8.RuneStart(line[end]) {
 		end--

@@ -308,7 +308,7 @@ Jika pencarian berjalan tetapi tidak menemukan hasil, `No matches found` diikuti
 ### Batas {#limits-3}
 
 - `search_text` literal harus satu baris dengan panjang maksimal **256 byte UTF-8**. Karakter LF, termasuk dalam CRLF, atau kueri yang terlalu panjang ditolak sebelum Git dijalankan. Untuk mencari beberapa string literal, lakukan pemanggilan terpisah untuk setiap string.
-- Baris yang cocok dan panjangnya **512 byte atau kurang** dikembalikan utuh. Untuk baris yang lebih panjang, batas ukuran tidak menghitung prefiks `line|`. Kedua mode tidak memotong karakter UTF-8 yang valid atau mengalihkan byte tersisa dari satu sisi ke sisi lain.
+- Setiap baris yang cocok menampilkan **maksimal 512 byte**. Pencarian luas dapat menampilkan cuplikan meski panjang baris kurang dari 512 byte. Persempit pencarian atau gunakan `file_read` untuk membaca konteks lengkap. Prefiks `line|` tidak dihitung. Kedua mode tidak memotong karakter UTF-8 yang valid atau mengalihkan byte tersisa dari satu sisi ke sisi lain.
   - Literal: kecocokan pertama diprioritaskan. Sisa byte dibagi merata sebelum dan sesudah kecocokan (jika tersisa satu byte, bagian sesudahnya mendapat tambahan itu). Jika kecocokan tanpa membedakan huruf besar dan kecil itu sendiri melebihi 512 byte, hanya bagian awalnya yang ditampilkan.
   - Regex: menampilkan hingga 256 byte sebelum kecocokan pertama dan hingga 256 byte mulai dari kecocokan tersebut. Bagian akhir kecocokan yang panjang mungkin tidak terlihat.
 - Alat mengembalikan paling banyak **100 baris yang cocok dari seluruh berkas**. Jika ada lebih banyak kecocokan, keluaran diawali catatan. Persempit `file_patterns` untuk melihat hasil lainnya.

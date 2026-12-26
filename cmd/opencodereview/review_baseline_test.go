@@ -34,6 +34,7 @@ func TestRepositoryBaseline(t *testing.T) {
 		{"repaired", bad, good, "", false, 2, 0},
 		{"clean", good, good, "", false, 2, 0},
 		{"rejected", good, bad, "reject", false, 3, 0},
+		{"combined reasons", good, bad, "combined", false, 3, 0},
 		{"unavailable filter", good, bad, "read", true, 3, 1},
 		{"missing removal ids", good, bad, "missing", true, 3, 1},
 		{"unknown removal id", good, bad, "unknown", true, 3, 1},
@@ -100,6 +101,8 @@ func TestRepositoryBaseline(t *testing.T) {
 						sendWorkspaceToolCalls(t, w, workspaceToolCall("unknown", "report_incorrect_comments", `{"analysis":["c-1 remove"],"comment_ids":["c-1"]}`))
 					case "conflict":
 						sendWorkspaceToolCalls(t, w, approve, reject)
+					case "combined":
+						sendWorkspaceToolCalls(t, w, workspaceToolCall("reject", "report_incorrect_comments", `{"analysis":"c-0 rejected by fixture","comment_ids":["c-0"]}`))
 					case "reject":
 						sendWorkspaceToolCalls(t, w, reject)
 					case "approve":

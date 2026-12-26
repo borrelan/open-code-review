@@ -451,8 +451,8 @@ search. If no search ran (for example, on an empty tree), no mode is reported.
 - Literal `search_text` must be a single line of at most **256 UTF-8 bytes**.
   A line feed (including one in CRLF) or an overlong query is rejected before
   Git runs. To search for several literals, make a separate call for each.
-- Matching lines of **512 bytes or less** are returned in full. For longer
-  lines, the budget excludes the `line|` prefix. Neither mode splits valid
+- Search returns up to **512 bytes per matching line**. Broad searches can show shorter excerpts even for lines under 512 bytes. Narrow the search or use `file_read` for full context. The window excludes the `line|` prefix.
+  Neither mode splits valid
   UTF-8 characters or transfers unused bytes from one side to the other.
   - Literal: the first match gets priority. The remaining bytes are split
     evenly before and after it (the suffix gets any odd byte). If a

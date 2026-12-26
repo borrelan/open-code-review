@@ -337,3 +337,59 @@ func TestUnverifiedScopedClaimCannotSeedResume(t *testing.T) {
 		t.Fatal("lost diagnostic candidate or filter warning")
 	}
 }
+
+func TestFilterOverflowPreservesJointDecision(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	for _, variant := range []string{"duplicate", "distinct", "invalid", "roomy", "other file", "no diff"} {
+		t.Run(variant, func(t *testing.T) {
+			client := &handoffClient{assessed: true}
+			a, g := newHandoffAgent(t, session.ReviewModeRange, client, 1)
+			capture := &filterRequestCaptureClient{}
+			if variant != "invalid" {
+				capture.response = &llm.ChatResponse{Choices: []llm.Choice{{Message: llm.ResponseMessage{ToolCalls: []llm.ToolCall{{Type: "function", Function: llm.FunctionCall{Name: "approve_all_comments", Arguments: "{}"}}}}}}}
+			}
+			a.args.LLMClient = capture
+			a.args.Template.MaxTokens = 1000
+			if variant == "roomy" {
+				a.args.Template.MaxTokens = 10000
+			}
+			snippet := strings.Repeat(" result", 490)
+			g.Diffs[0].Diff = "+" + snippet + "\n+OTHER_CHANGE"
+			if variant == "other file" {
+				g.Diffs = append(g.Diffs, model.Diff{NewPath: "sibling.go", Diff: g.Diffs[0].Diff})
+				g.Diffs[0].Diff = "+different"
+			}
+			if variant == "no diff" {
+				a.args.Template.ReviewFilterTask.Messages[0].Content = "{{comments}}"
+			}
+			if variant == "distinct" {
+				snippet += " UNIQUE_EVIDENCE"
+			}
+			for _, claim := range []string{"first claim", "second claim"} {
+				a.args.CommentCollector.Add(model.LlmComment{Path: "example.go", Content: claim, ExistingCode: snippet})
+			}
+			ok := a.filterGroupRound(t.Context(), g, nil, nil, "", nil, false)
+			if ok != (variant == "duplicate" || variant == "roomy") || len(a.args.CommentCollector.Comments()) != 2 {
+				t.Fatalf("result %v, warnings %v", ok, a.Warnings())
+			}
+			if variant == "distinct" || variant == "other file" || variant == "no diff" {
+				if capture.calls != 0 {
+					t.Fatal("sent incomplete evidence")
+				}
+				return
+			}
+			if capture.calls != 1 {
+				t.Fatalf("expected one joint decision, got %d", capture.calls)
+			}
+			prompt := capture.request.Messages[len(capture.request.Messages)-1].ExtractText()
+			for _, s := range []string{g.Diffs[0].Diff, "first claim", "second claim", "c-0", "c-1"} {
+				if !strings.Contains(prompt, s) {
+					t.Fatal("lost filter evidence")
+				}
+			}
+			if strings.Contains(prompt, "existing_code") != (variant == "roomy") {
+				t.Fatal("unexpected snippet projection")
+			}
+		})
+	}
+}

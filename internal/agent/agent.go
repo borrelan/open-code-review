@@ -2084,20 +2084,43 @@ func (a *Agent) filterGroupRound(ctx context.Context, g FileGroup, from, baselin
 	for i, c := range candidates {
 		candidateComments[i] = c.cm
 	}
-	replacer := strings.NewReplacer(
-		"{{path}}", groupKey,
-		"{{diff}}", buildConcatenatedDiffs(g.Diffs),
-		"{{comments}}", buildGroupFilterCommentsJSON(candidateComments),
-	)
-	messages := make([]llm.Message, 0, len(ft.Messages))
-	for _, m := range ft.Messages {
-		messages = append(messages, llm.NewTextMessage(m.Role, replacer.Replace(m.Content)))
+	fullDiff := buildConcatenatedDiffs(g.Diffs)
+	render := func() []llm.Message {
+		replacer := strings.NewReplacer(
+			"{{path}}", groupKey,
+			"{{diff}}", fullDiff,
+			"{{comments}}", buildGroupFilterCommentsJSON(candidateComments),
+		)
+		messages := make([]llm.Message, 0, len(ft.Messages))
+		for _, m := range ft.Messages {
+			messages = append(messages, llm.NewTextMessage(m.Role, replacer.Replace(m.Content)))
+		}
+		return messages
 	}
-
+	messages := render()
 	limit := llmloop.PromptTokenLimit(a.args.Template.MaxTokens)
 	if limit > 0 && countMessagesTokens(messages) > limit {
-		a.recordWarning("review_filter_unavailable", groupKey, "filter input exceeds prompt budget; candidates retained without validation")
-		return false
+		// Keep all claims together for contradiction checks. Only elide a
+		// repeated snippet when the same file supplies it in the actual prompt.
+		byPath := make(map[string]string, len(g.Diffs))
+		for _, m := range ft.Messages {
+			if strings.Contains(m.Content, "{{diff}}") {
+				for _, d := range g.Diffs {
+					byPath[d.NewPath] = d.Diff
+				}
+				break
+			}
+		}
+		for i, c := range candidateComments {
+			if c.ExistingCode != "" && strings.Contains(byPath[c.Path], c.ExistingCode) {
+				candidateComments[i].ExistingCode = ""
+			}
+		}
+		messages = render()
+		if countMessagesTokens(messages) > limit {
+			a.recordWarning("review_filter_unavailable", groupKey, "filter input exceeds prompt budget; candidates retained without validation")
+			return false
+		}
 	}
 	if rule != "" {
 		msg := llm.NewTextMessage("user", "Applicable project rules\n"+rule)
@@ -2257,7 +2280,16 @@ func parseFilterDecision(calls []llm.ToolCall, text string, total int, scoped bo
 			}
 			if scoped {
 				var reasons []string
-				if len(args.CommentIDs) == 0 || json.Unmarshal(args.Analysis, &reasons) != nil || len(reasons) == 0 || slices.ContainsFunc(reasons, func(s string) bool { return strings.TrimSpace(s) == "" }) {
+				// Some providers combine explanations into one string. Only
+				// the separately validated IDs carry decision authority.
+				if json.Unmarshal(args.Analysis, &reasons) != nil {
+					var combined string
+					if json.Unmarshal(args.Analysis, &combined) != nil {
+						return nil
+					}
+					reasons = []string{combined}
+				}
+				if len(args.CommentIDs) == 0 || len(reasons) == 0 || slices.ContainsFunc(reasons, func(s string) bool { return strings.TrimSpace(s) == "" }) {
 					return nil
 				}
 			}
