@@ -2153,6 +2153,8 @@ func (a *Agent) filterGroupRound(ctx context.Context, g FileGroup, from, baselin
 	ctx = llm.ContextWithSessionKey(ctx,
 		llm.SessionTaskKey(a.session.SessionID, string(session.ReviewFilterTask), groupKey))
 	var indices map[int]struct{}
+	var correction filterCorrection
+	tools := filterTools
 	for attempt := range 2 {
 		rec := fs.AppendTaskRecord(session.ReviewFilterTask, messages)
 		startTime := time.Now()
@@ -2162,7 +2164,7 @@ func (a *Agent) filterGroupRound(ctx context.Context, g FileGroup, from, baselin
 		resp, err := a.args.LLMClient.CompletionsWithCtx(reqCtx, llm.ChatRequest{
 			Model:     a.args.Model,
 			Messages:  messages,
-			Tools:     filterTools,
+			Tools:     tools,
 			MaxTokens: a.args.Template.CompletionTokenLimit(),
 		})
 		duration := time.Since(startTime)
@@ -2185,24 +2187,32 @@ func (a *Agent) filterGroupRound(ctx context.Context, g FileGroup, from, baselin
 		rec.SetResponse(resp, duration)
 		a.runner.RecordUsage(resp.Usage)
 
-		// An empty removal list is not approval. Ask only the filter for
-		// an explicit decision, retaining the same evidence and candidate IDs.
 		calls := resp.ToolCalls()
+		if correction == conflictingDecisions {
+			indices = resolveFilterConflict(calls, len(candidates))
+			break
+		}
 		if attempt > 0 && len(calls) != 1 {
 			break
 		}
-		var emptyList bool
-		indices, emptyList = parseFilterDecision(calls, resp.Content(), len(candidates), a.runner.RequiresAssessments())
-		if !emptyList || attempt > 0 || ctx.Err() != nil || a.args.MaxTokensBudget > 0 && (a.budgetExceeded.Load() || a.runner.TotalTokensUsed() >= a.args.MaxTokensBudget) {
+		indices, correction = parseFilterDecision(calls, resp.Content(), len(candidates), a.runner.RequiresAssessments())
+		if correction == "" || attempt > 0 || ctx.Err() != nil || a.args.MaxTokensBudget > 0 && (a.budgetExceeded.Load() || a.runner.TotalTokensUsed() >= a.args.MaxTokensBudget) {
 			break
 		}
-		messages = append(messages, llm.NewTextMessage("user", "The empty removal list was invalid. Decide again using the same evidence. Call approve_all_comments to keep all, or report_incorrect_comments with at least one valid comment ID to remove."))
+		if correction == conflictingDecisions {
+			tools = conflictTools
+		}
+		messages = append(messages, llm.NewTextMessage("user", string(correction)))
 		if limit > 0 && countMessagesTokens(messages) > limit {
 			break
 		}
 	}
 	if indices == nil {
-		a.recordWarning("review_filter_unavailable", groupKey, "filter returned no recognized decision; candidates retained without validation")
+		reason := "filter returned no recognized decision; candidates retained without validation"
+		if correction == conflictingDecisions {
+			reason = "filter conflict unresolved; all candidates retained without validation"
+		}
+		a.recordWarning("review_filter_unavailable", groupKey, reason)
 		return false
 	}
 	telemetry.SetAttr(span, "comments.filtered", len(indices))
@@ -2276,29 +2286,39 @@ func validFilterExplanation(raw json.RawMessage) bool {
 	return len(reasons) > 0 && !slices.ContainsFunc(reasons, func(s string) bool { return strings.TrimSpace(s) == "" })
 }
 
-// A provider may serialize the array parameter once. Normalize the
-// representation before validating the decision. Decode keys in order so
-// a second comment_ids cannot silently replace a conflicting first list.
-func scopedFilterArguments(raw string) (ids []string, explained, valid bool) {
+// Reject duplicate keys before they can overwrite a conflicting decision.
+func filterObject(raw string) map[string]json.RawMessage {
 	if !json.Valid([]byte(raw)) {
-		return nil, false, false
+		return nil
 	}
 	dec := json.NewDecoder(strings.NewReader(raw))
 	if tok, _ := dec.Token(); tok != json.Delim('{') {
-		return nil, false, false
+		return nil
 	}
-	seen := map[string]bool{}
+	fields := map[string]json.RawMessage{}
 	for dec.More() {
 		key, err := dec.Token()
 		name, ok := key.(string)
-		if err != nil || !ok || seen[name] {
-			return nil, false, false
+		if err != nil || !ok || fields[name] != nil {
+			return nil
 		}
-		seen[name] = true
+
 		var value json.RawMessage
 		if dec.Decode(&value) != nil {
-			return nil, false, false
+			return nil
 		}
+		fields[name] = value
+	}
+	return fields
+}
+
+// A provider may serialize the array parameter once.
+func scopedFilterArguments(raw string) (ids []string, explained, valid bool) {
+	fields := filterObject(raw)
+	if fields == nil {
+		return nil, false, false
+	}
+	for name, value := range fields {
 		switch name {
 		case "analysis", "reason":
 			if !validFilterExplanation(value) {
@@ -2326,9 +2346,14 @@ func scopedFilterArguments(raw string) (ids []string, explained, valid bool) {
 // A scoped decision is atomic. Ignoring a bad ID could approve the wrong
 // finding or turn an invalid response into permission for another pass.
 // Older callers still accept partial removal lists and text fallback.
-func parseFilterDecision(calls []llm.ToolCall, text string, total int, scoped bool) (removed map[int]struct{}, emptyList bool) {
+func parseFilterDecision(calls []llm.ToolCall, text string, total int, scoped bool) (removed map[int]struct{}, correction filterCorrection) {
 	if scoped && len(calls) > 1 {
-		return nil, false
+		for _, call := range calls {
+			if call.Function.Name != "approve_all_comments" && call.Function.Name != "report_incorrect_comments" {
+				return nil, ""
+			}
+		}
+		return nil, conflictingDecisions
 	}
 	var indices map[int]struct{}
 	for _, call := range calls {
@@ -2336,23 +2361,23 @@ func parseFilterDecision(calls []llm.ToolCall, text string, total int, scoped bo
 		if scoped {
 			parsed, explained, valid := scopedFilterArguments(call.Function.Arguments)
 			if !valid {
-				return nil, false
+				return nil, ""
 			}
 			switch call.Function.Name {
 			case "approve_all_comments":
 				if len(parsed) != 0 {
-					return nil, false
+					return nil, conflictingDecisions
 				}
 			case "report_incorrect_comments":
 				if !explained || parsed == nil {
-					return nil, false
+					return nil, ""
 				}
 				if len(parsed) == 0 {
-					return nil, true
+					return nil, emptyRemoval
 				}
 				ids = parsed
 			default:
-				return nil, false
+				return nil, ""
 			}
 		} else {
 			switch call.Function.Name {
@@ -2373,29 +2398,33 @@ func parseFilterDecision(calls []llm.ToolCall, text string, total int, scoped bo
 			indices = make(map[int]struct{})
 		}
 		if !addFilterIDs(indices, ids, total, scoped) {
-			return nil, false
+			return nil, ""
 		}
 	}
 	if indices != nil {
-		return indices, false
+		return indices, ""
 	}
 	var ids []string
 	if json.Unmarshal([]byte(llmloop.StripMarkdownFences(text)), &ids) != nil || ids == nil {
-		return nil, false
+		return nil, ""
 	}
 	indices = make(map[int]struct{})
 	if !addFilterIDs(indices, ids, total, scoped) {
-		return nil, false
+		return nil, ""
 	}
-	return indices, false
+	return indices, ""
+}
+
+func filterIndex(id string, total int) (int, bool) {
+	idx, err := strconv.Atoi(strings.TrimPrefix(id, "c-"))
+	return idx, err == nil && idx >= 0 && idx < total && id == "c-"+strconv.Itoa(idx)
 }
 
 func addFilterIDs(indices map[int]struct{}, ids []string, total int, scoped bool) bool {
 	for _, id := range ids {
-		var idx int
-		_, err := fmt.Sscanf(id, "c-%d", &idx)
+		idx, valid := filterIndex(id, total)
 		_, duplicate := indices[idx]
-		if err != nil || idx < 0 || idx >= total || id != "c-"+strconv.Itoa(idx) || duplicate {
+		if !valid || duplicate {
 			if scoped {
 				return false
 			}

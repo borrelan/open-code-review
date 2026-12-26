@@ -39,7 +39,9 @@ func TestRepositoryBaseline(t *testing.T) {
 		{"unavailable filter", good, bad, "read", true, 3, 1},
 		{"missing removal ids", good, bad, "missing", true, 3, 1},
 		{"unknown removal id", good, bad, "unknown", true, 3, 1},
-		{"conflicting decisions", good, bad, "conflict", true, 3, 1},
+		{"unresolved conflict", good, bad, "conflict", true, 4, 1},
+		{"conflict resolved keep", good, bad, "conflict-keep", false, 5, 1},
+		{"conflict resolved mixed", good, bad, "conflict-mixed", false, 5, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			freshOCRHome(t)
@@ -72,6 +74,23 @@ func TestRepositoryBaseline(t *testing.T) {
 					t.Error("worktree leaked into pinned review")
 				}
 				done := workspaceToolCall("done", "task_done", fixtureDoneArgs(path))
+				if strings.HasPrefix(tc.filter, "conflict") && step >= 4 {
+					if step == 4 {
+						if len(req.Tools) != 1 || req.Tools[0].Function.Name != "resolve_review_conflict" || !strings.Contains(prompt.String(), "The inclusive boundary now rejects 10.") || !strings.Contains(prompt.String(), base) || !strings.Contains(prompt.String(), "c-0") || strings.Contains(prompt.String(), "rejected by fixture") {
+							t.Error("conflict needs a fresh decision over original evidence and candidates only")
+						}
+						args := `{"decisions":[]}`
+						switch tc.filter {
+						case "conflict-keep":
+							args = `{"decisions":[{"id":"c-0","decision":"keep","reason":"The new bound excludes ten."}]}`
+						case "conflict-mixed":
+							args = `{"decisions":[{"id":"c-1","decision":"remove","reason":"Values above ten still fail the comparison."},{"id":"c-0","decision":"keep","reason":"The new bound excludes ten."}]}`
+						}
+						sendWorkspaceToolCalls(t, w, workspaceToolCall("resolve", "resolve_review_conflict", args))
+						return
+					}
+					step--
+				}
 				switch step {
 				case 1:
 					sendWorkspaceToolCalls(t, w, workspaceToolCall("before", "file_read", `{"file_path":"limit.go","side":"old"}`), workspaceToolCall("after", "file_read", `{"file_path":"limit.go"}`))
@@ -83,7 +102,11 @@ func TestRepositoryBaseline(t *testing.T) {
 						t.Errorf("wrong baseline or head: %v", seen)
 					}
 					if strings.Contains(seen["before"], good) && strings.Contains(seen["after"], bad) {
-						sendWorkspaceToolCalls(t, w, workspaceToolCall("report", "code_comment", `{"comments":[{"path":"limit.go","existing_code":"func Accept(n int) bool { return n < 10 }","content":"The inclusive boundary now rejects 10.","severity":"medium","category":"bug"}]}`), done)
+						args := `{"comments":[{"path":"limit.go","existing_code":"func Accept(n int) bool { return n < 10 }","content":"The inclusive boundary now rejects 10.","severity":"medium","category":"bug"}]}`
+						if tc.filter == "conflict-mixed" {
+							args = strings.TrimSuffix(args, "]}") + `,{"path":"limit.go","existing_code":"func Accept(n int) bool { return n < 10 }","content":"Values above 10 now pass.","severity":"medium","category":"bug"}]}`
+						}
+						sendWorkspaceToolCalls(t, w, workspaceToolCall("report", "code_comment", args), done)
 					} else {
 						sendWorkspaceToolCalls(t, w, done)
 					}
@@ -100,7 +123,7 @@ func TestRepositoryBaseline(t *testing.T) {
 						sendWorkspaceToolCalls(t, w, workspaceToolCall("missing", "report_incorrect_comments", `{"analysis":["c-0 remove"],"incorrect_comment_ids":["c-0"]}`))
 					case "unknown":
 						sendWorkspaceToolCalls(t, w, workspaceToolCall("unknown", "report_incorrect_comments", `{"analysis":["c-1 remove"],"comment_ids":["c-1"]}`))
-					case "conflict":
+					case "conflict", "conflict-keep", "conflict-mixed":
 						sendWorkspaceToolCalls(t, w, approve, reject)
 					case "empty":
 						sendWorkspaceToolCalls(t, w, workspaceToolCall("empty", "report_incorrect_comments", `{"analysis":"unsupported","comment_ids":[]}`))
@@ -153,6 +176,9 @@ func TestRepositoryBaseline(t *testing.T) {
 			if tc.comments == 1 && (result.Comments[0].Path != path || result.Comments[0].StartLine != 3) {
 				t.Fatal("wrong finding location")
 			}
+			if tc.filter == "conflict-mixed" && !strings.Contains(result.Comments[0].Content, "rejects 10") {
+				t.Fatal("wrong candidate survived")
+			}
 			if tc.invalidFilter {
 				if err == nil || len(c.Failed) != 1 || len(c.Completed) != 0 || len(result.Warnings) != 1 || result.Warnings[0].Type != "review_filter_unavailable" {
 					t.Fatalf("unverified review accepted: %v %+v", err, result.Warnings)
@@ -176,7 +202,7 @@ func TestRepositoryBaseline(t *testing.T) {
 				// A closed, failed parent is admissible for retry, never for coverage.
 				resumed, stderr, err := runReviewCapturingBoth(t, repo, "json", "--resume", result.SessionID, "--effort", "medium", "--concurrency", "1", "--timeout", "0", "--max-tokens-budget", "0")
 				var child jsonOutput
-				if err != nil || json.Unmarshal([]byte(resumed), &child) != nil || child.Manifest == nil || child.Manifest.TerminalState != session.StateComplete || child.SessionID == result.SessionID || len(child.Manifest.Coverage.Reused) != 0 || len(child.Manifest.Coverage.Completed) != 1 || len(child.Comments) != 0 || requests.Load() != 4 {
+				if err != nil || json.Unmarshal([]byte(resumed), &child) != nil || child.Manifest == nil || child.Manifest.TerminalState != session.StateComplete || child.SessionID == result.SessionID || len(child.Manifest.Coverage.Reused) != 0 || len(child.Manifest.Coverage.Completed) != 1 || len(child.Comments) != 0 || int(requests.Load()) != tc.calls+1 {
 					t.Fatalf("failed group was not independently retried: %v %s requests=%d", err, stderr, requests.Load())
 				}
 			} else if err != nil || result.Manifest.TerminalState != session.StateComplete || len(c.Completed) != 1 || len(c.Failed) != 0 || len(result.Warnings) != 0 {

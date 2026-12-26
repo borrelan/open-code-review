@@ -1398,3 +1398,34 @@ func TestScopedFilterDecision(t *testing.T) {
 		})
 	}
 }
+
+func TestResolveConflictingFindings(t *testing.T) {
+	const keep = `{"id":"c-1","decision":"keep","reason":"second issue is independently supported"}`
+	const remove = `{"id":"c-0","decision":"remove","reason":"first claim contradicted"}`
+	for _, tc := range []struct {
+		name, rows string
+		ok         bool
+	}{
+		{"different verdicts", keep + "," + remove, true},
+		{"missing", remove, false},
+		{"duplicate", keep + "," + keep, false},
+		{"unknown", keep + `,{"id":"c-2","decision":"remove","reason":"not a candidate"}`, false},
+		{"unresolved", keep + `,{"id":"c-0","decision":"unresolved","reason":"missing evidence"}`, false},
+		{"blank", keep + `,{"id":"c-0","decision":"remove","reason":" "}`, false},
+		{"duplicate key", keep + `,{"id":"c-0","decision":"keep","decision":"remove","reason":"contradictory"}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			call := llm.ToolCall{Function: llm.FunctionCall{Name: "resolve_review_conflict", Arguments: `{"decisions":[` + tc.rows + `]}`}}
+			got := resolveFilterConflict([]llm.ToolCall{call}, 2)
+			if !tc.ok && got != nil {
+				t.Fatalf("partial decision applied %v", got)
+			}
+			if _, removed := got[0]; tc.ok && (!removed || len(got) != 1) {
+				t.Fatalf("wrong removal %v", got)
+			}
+			if resolveFilterConflict([]llm.ToolCall{call, call}, 2) != nil {
+				t.Fatal("competing resolutions accepted")
+			}
+		})
+	}
+}
