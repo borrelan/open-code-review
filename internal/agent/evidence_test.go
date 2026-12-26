@@ -12,6 +12,7 @@ import (
 	"github.com/alibaba/open-code-review/internal/config/template"
 	"github.com/alibaba/open-code-review/internal/diff"
 	"github.com/alibaba/open-code-review/internal/evidence"
+	"github.com/alibaba/open-code-review/internal/gitcmd"
 	"github.com/alibaba/open-code-review/internal/llm"
 	"github.com/alibaba/open-code-review/internal/model"
 	"github.com/alibaba/open-code-review/internal/session"
@@ -368,7 +369,7 @@ func TestFilterOverflowPreservesJointDecision(t *testing.T) {
 			for _, claim := range []string{"first claim", "second claim"} {
 				a.args.CommentCollector.Add(model.LlmComment{Path: "example.go", Content: claim, ExistingCode: snippet})
 			}
-			ok := a.filterGroupRound(t.Context(), g, nil, nil, "", nil, false)
+			ok := a.filterGroupRound(t.Context(), g, nil, nil, "", "", nil, false)
 			if ok != (variant == "duplicate" || variant == "roomy") || len(a.args.CommentCollector.Comments()) != 2 {
 				t.Fatalf("result %v, warnings %v", ok, a.Warnings())
 			}
@@ -391,5 +392,25 @@ func TestFilterOverflowPreservesJointDecision(t *testing.T) {
 				t.Fatal("unexpected snippet projection")
 			}
 		})
+	}
+}
+
+func TestLinkEvidenceUnavailable(t *testing.T) {
+	sealed := diff.InputResolution{ResolvedHead: strings.Repeat("a", 40)}
+	a := Agent{args: Args{RepoDir: t.TempDir(), SealedInput: &sealed, GitRunner: gitcmd.New(1), ScopedGroups: true, ReviewMode: session.ReviewModeRange}, inputResolution: sealed}
+	files := []model.Diff{{NewPath: "test.md", NewFileContent: "[link](missing.md)"}}
+	if got := a.markdownEvidence(t.Context(), files); got != "" {
+		t.Fatal("failed git query claimed evidence", got)
+	}
+	a.args.ReviewMode = session.ReviewModeWorkspace
+	if got := a.markdownEvidence(t.Context(), files); got != "" {
+		t.Fatal("workspace claimed pinned evidence")
+	}
+	messages := []llm.Message{llm.NewTextMessage("user", "full diff")}
+	for _, size := range []int{1, localEvidencePromptBytes + 1} {
+		a.args.Template.MaxTokens = size
+		if len(a.appendLinkEvidence(messages, strings.Repeat("x", size))) != 1 {
+			t.Fatal("optional evidence exceeds available space")
+		}
 	}
 }

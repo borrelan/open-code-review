@@ -1155,7 +1155,7 @@ func (a *Agent) ruleConfigSHA256() string {
 		}
 		// Hash the effective review instructions, independent of execution
 		// settings such as concurrency or the model's context capacity.
-		fields = append(fields, "completion_policy", "per_path_assessments_v4",
+		fields = append(fields, "completion_policy", "per_path_assessments_v5",
 			"rounds", strconv.Itoa(tpl.ReviewRounds()))
 		for _, task := range []*template.LlmConversation{&tpl.MainTask, tpl.PlanTask, filter} {
 			// Conversation fields contain only strings and slices of strings or messages.
@@ -1602,6 +1602,7 @@ func (a *Agent) executeGroupSubtask(ctx context.Context, g FileGroup) (bool, *su
 	mode := a.reviewMode()
 	sealed := a.args.SealedInput
 	pinned := sealed != nil && sealed.ResolvedHead != "" && (mode == session.ReviewModeRange || mode == session.ReviewModeCommit)
+	links := a.markdownEvidence(ctx, g.Diffs)
 	parent := a.args.Resume
 	retry := pinned && a.runner.RequiresAssessments() && parent != nil && parent.Manifest != nil &&
 		parent.Manifest.Input.ResolvedHead == sealed.ResolvedHead && parent.Manifest.Input.ResolvedBase == sealed.ResolvedBase
@@ -1671,7 +1672,8 @@ func (a *Agent) executeGroupSubtask(ctx context.Context, g FileGroup) (bool, *su
 			messages = a.appendGroupReads(messages, reads.RoundContext, groupKey)
 			tokens = llmloop.CountMessagesTokens(messages)
 		}
-		if enriched := a.appendSelectedContext(messages, g.Diffs); len(enriched) > len(messages) {
+		enriched := a.appendSelectedContext(messages, g.Diffs)
+		if enriched = a.appendLinkEvidence(enriched, links); len(enriched) > len(messages) {
 			messages = enriched
 			tokens = llmloop.CountMessagesTokens(messages)
 		}
@@ -1723,7 +1725,7 @@ func (a *Agent) executeGroupSubtask(ctx context.Context, g FileGroup) (bool, *su
 				recheck = true
 			}
 		}
-		canContinue := a.filterGroupRound(ctx, g, from, baseline, rule, reads, recheck)
+		canContinue := a.filterGroupRound(ctx, g, from, baseline, rule, links, reads, recheck)
 		confirmed = nil
 		added := false
 		for _, d := range g.Diffs {
@@ -2035,12 +2037,12 @@ func (a *Agent) executeGroupPlanPhase(ctx context.Context, g FileGroup, concaten
 // are candidates for filtering (per-round isolation). When from is nil, all
 // comments for the group's paths are filtered (legacy full-group behavior).
 func (a *Agent) executeGroupReviewFilter(ctx context.Context, g FileGroup, from map[string]int) {
-	a.filterGroupRound(ctx, g, from, nil, a.resolveGroupSystemRule(g.Diffs), nil, false)
+	a.filterGroupRound(ctx, g, from, nil, a.resolveGroupSystemRule(g.Diffs), "", nil, false)
 }
 
 // filterGroupRound reports whether the configured validation policy permits
 // using retained findings to drive another round. Explicit skips opt out.
-func (a *Agent) filterGroupRound(ctx context.Context, g FileGroup, from, baseline map[string]int, rule string, reads *reviewtask.ReadSnapshot, recheck bool) bool {
+func (a *Agent) filterGroupRound(ctx context.Context, g FileGroup, from, baseline map[string]int, rule, links string, reads *reviewtask.ReadSnapshot, recheck bool) bool {
 	groupKey := fileGroupKey(g.Diffs)
 	ctx, span := telemetry.StartSpan(ctx, "review_filter.execute")
 	defer span.End()
@@ -2136,6 +2138,7 @@ func (a *Agent) filterGroupRound(ctx context.Context, g FileGroup, from, baselin
 		a.recordWarning("local_evidence_omitted", groupKey, "filter analyzer context exceeded the prompt budget")
 	}
 	messages = a.appendGroupReads(messages, reads.Context, groupKey)
+	messages = a.appendLinkEvidence(messages, links)
 
 	// Keep the decision request after untrusted read history. The filter has
 	// no source tools, even when an earlier observation describes a read.

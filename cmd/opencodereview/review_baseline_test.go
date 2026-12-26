@@ -250,3 +250,49 @@ func TestProviderExclusionsReachManifest(t *testing.T) {
 		t.Fatalf("calls=%d coverage=%+v", calls.Load(), c)
 	}
 }
+
+func TestPinnedMarkdownLinkEvidence(t *testing.T) {
+	freshOCRHome(t)
+	repo := t.TempDir()
+	gitIn(t, repo, "init", "-q")
+	commitFile(t, repo, "guide one.md", "PRIVATE_BODY", "target")
+	const doc = "docs/readme.md"
+	if err := os.Mkdir(filepath.Join(repo, "docs"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	const links = "[missing](gone.md)\n[again](./gone.md#frag) [ok](../guide%20one.md#intro)\n" +
+		"[data](data.json) [external](https://example.invalid/a.md) [secret](../.ssh/key.json) [outside](../../escape.md)\n" +
+		"~~~\n[fake](fake.md)\n~~~\n"
+	commitFile(t, repo, doc, links, "document")
+	if err := os.WriteFile(filepath.Join(repo, "docs", "gone.md"), []byte("DIRTY"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(repo, "guide one.md")); err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	startWorkspaceToolModel(t, func(w http.ResponseWriter, req llm.ChatRequest) {
+		var text strings.Builder
+		for _, m := range req.Messages {
+			text.WriteString(m.ExtractText())
+		}
+		prompt := text.String()
+		if strings.Count(prompt, `docs/readme.md:1 | [missing](gone.md)`) != 1 || strings.Count(prompt, `no entry "docs/gone.md"`) != 1 || strings.Count(prompt, `file "guide one.md"`) != 1 || strings.Contains(prompt, "PRIVATE_BODY") || strings.Contains(prompt, "DIRTY") || strings.Contains(prompt, `no entry "docs/fake.md"`) || strings.Contains(prompt, `no entry ".ssh/key.json"`) || strings.Count(prompt, `no entry "docs/data.json"`) != 1 || strings.Contains(prompt, `no entry "../escape.md"`) {
+			t.Error("missing or unsafe pinned link evidence")
+		}
+		done := workspaceToolCall("done", "task_done", fixtureDoneArgs(doc))
+		switch calls.Add(1) {
+		case 1:
+			sendWorkspaceToolCalls(t, w, workspaceToolCall("report", "code_comment", `{"comments":[{"path":"docs/readme.md","existing_code":"[missing](gone.md)","content":"The local link has no target.","severity":"low","category":"documentation"}]}`), done)
+		case 2:
+			sendWorkspaceToolCalls(t, w, workspaceToolCall("approve", "approve_all_comments", `{}`))
+		default:
+			sendWorkspaceToolCalls(t, w, done)
+		}
+	})
+	out, stderr, err := runReviewCapturingBoth(t, repo, "json", "--effort", "medium", "--concurrency", "1")
+	var result jsonOutput
+	if err != nil || json.Unmarshal([]byte(out), &result) != nil || result.Manifest == nil || result.Manifest.TerminalState != session.StateComplete || len(result.Manifest.Coverage.Completed) != 1 || calls.Load() != 3 || len(result.Comments) != 1 {
+		t.Fatalf("review %v %s calls=%d", err, stderr, calls.Load())
+	}
+}
