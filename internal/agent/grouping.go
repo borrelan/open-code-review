@@ -175,6 +175,25 @@ func callGroupingLLM(ctx context.Context, diffs []model.Diff, client llm.LLMClie
 		}
 	}()
 
+	maxTokens := tpl.CompletionTokenLimit()
+	if maxTokens <= 0 {
+		maxTokens = 4096
+	}
+
+	// Every valid partition must name every index. If even a flat list
+	// exceeds the configured output capacity, keep the local partition.
+	if len(diffs) > maxEvidenceFiles {
+		var indexes strings.Builder
+		for i := range diffs {
+			if i != 0 {
+				indexes.WriteByte(',')
+			}
+			fmt.Fprint(&indexes, i)
+		}
+		if llm.CountTokensForModel(indexes.String(), modelName) > maxTokens {
+			return nil, nil, fmt.Errorf("grouping indices exceed completion capacity")
+		}
+	}
 	messages := groupingMessages(diffs, tpl, tokenLimit, hints)
 	if messages == nil {
 		return nil, nil, fmt.Errorf("grouping prompt has no user file list")
@@ -209,11 +228,6 @@ func callGroupingLLM(ctx context.Context, diffs []model.Diff, client llm.LLMClie
 			TaskType:  string(session.GroupingTask),
 			RequestNo: rec.RequestNo,
 		})
-	}
-
-	maxTokens := tpl.CompletionTokenLimit()
-	if maxTokens <= 0 {
-		maxTokens = 4096
 	}
 
 	resp, err := client.CompletionsWithCtx(ctx, llm.ChatRequest{

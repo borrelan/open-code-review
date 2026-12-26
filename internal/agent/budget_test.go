@@ -5,6 +5,7 @@ package agent
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -564,5 +565,31 @@ func TestDispatchRenderedBudgetIncludesBackgroundAndOtherFiles(t *testing.T) {
 	a.args.Background = ""
 	if !a.groupPromptFits(files[:2]) {
 		t.Fatal("expected the group to fit without background")
+	}
+}
+
+func TestLargeOtherFileInventory(t *testing.T) {
+	files := makeBudgetDiffs(9600)
+	for i := range files {
+		name := "other/" + strings.Repeat("folder/", 10) + files[i].NewPath
+		files[i].NewPath, files[i].OldPath = name, name
+	}
+	files[0] = model.Diff{NewPath: "pkg/owner.go", OldPath: "/dev/null", IsNew: true, Diff: "+func Owner() {}"}
+	files[len(files)-1] = model.Diff{NewPath: "pkg/use.go", OldPath: "/dev/null", IsNew: true}
+	a := newManifestFlowAgentWithClient(t, files[:1], nil, &promptSpy{})
+	a.diffs = files
+	a.args.Template.MaxTokens = 200000
+	a.args.Template.MainTask.Messages[0].Content = "{{diffs}} {{change_files}}"
+	others := a.buildChangeFilesExceptGroup(files[:1])
+	t.Logf("auxiliary bytes=%d group fits=%v", len(others), a.groupPromptFits(files[:1]))
+	if len(others) > localEvidencePromptBytes || !strings.Contains(others, "pkg/use.go") || strings.Contains(others, "owner.go") || !a.groupPromptFits(files[:1]) {
+		t.Fatal("other-file inventory lost a sibling or crowded out the selected diff")
+	}
+	entries := strings.Split(others, "\n")
+	if !strings.Contains(entries[len(entries)-1], fmt.Sprintf("%d other paths omitted", len(files)-len(entries))) || others != a.buildChangeFilesExceptGroup(files[:1]) {
+		t.Fatal("unstable inventory or incorrect omission count")
+	}
+	if len(a.diffs) != len(files) || !strings.Contains(buildConcatenatedDiffs(files[:1]), "+func Owner() {}") {
+		t.Fatal("changed review scope")
 	}
 }

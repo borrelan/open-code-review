@@ -16,21 +16,25 @@ const (
 	Continue ToolAction = iota
 	Complete
 	Fail
+	CommentAccepted
+	CompleteReview
 )
 
 type ToolOutcome struct {
-	Receipt string
-	Content string
-	Action  ToolAction
+	ObservedRead bool
+	Receipt      string
+	Content      string
+	Action       ToolAction
 }
 
 type ToolExecutor func(context.Context, string, llm.ToolCall, *session.TaskRecord, string) ToolOutcome
 
 type ToolCallResult struct {
-	Receipt    string
-	ToolCallID string
-	Name       string
-	Result     string
+	ObservedRead bool
+	Receipt      string
+	ToolCallID   string
+	Name         string
+	Result       string
 }
 
 type MessageTemplate struct {

@@ -43,7 +43,34 @@ func startWorkspaceToolModel(test *testing.T, respond func(http.ResponseWriter, 
 	test.Setenv("OCR_USE_ANTHROPIC", "false")
 }
 
+func fixtureDoneArgs(paths ...string) string {
+	var assessments []string
+	for _, path := range paths {
+		assessments = append(assessments, fmt.Sprintf(`{"path":%q,"assessment":"Checked the changed declaration against the captured fixture."}`, path))
+	}
+	return `{"state":"DONE","assessments":[` + strings.Join(assessments, ",") + `]}`
+}
+
 func workspaceToolCall(id, name, args string) llm.ToolCall {
+	switch name {
+	case "file_read", "file_read_diff", "code_search", "file_find":
+		var input map[string]any
+		if err := json.Unmarshal([]byte(args), &input); err != nil {
+			panic(err)
+		}
+		input["review_question"] = "Does the captured version match the changed declaration?"
+		if name == "file_read" {
+			input["end_line"] = 8
+		}
+		if name == "code_search" {
+			input["use_perl_regexp"] = false
+		}
+		raw, err := json.Marshal(input)
+		if err != nil {
+			panic(err)
+		}
+		args = string(raw)
+	}
 	return llm.ToolCall{ID: id, Type: "function", Function: llm.FunctionCall{Name: name, Arguments: args}}
 }
 
@@ -132,6 +159,10 @@ func TestWorkspaceAnalysisUsesOneSnapshot(test *testing.T) {
 				}
 				var calls []llm.ToolCall
 				call := func(id, name, args string) {
+					if task == "analysis" {
+						calls = append(calls, llm.ToolCall{ID: id, Type: "function", Function: llm.FunctionCall{Name: name, Arguments: args}})
+						return
+					}
 					calls = append(calls, workspaceToolCall(id, name, args))
 				}
 				if !started[task] {
@@ -160,7 +191,7 @@ func TestWorkspaceAnalysisUsesOneSnapshot(test *testing.T) {
 				} else if task == "analysis" {
 					call("done", "submit_analysis", `{"markdown":"Checked the workspace fixture."}`)
 				} else {
-					call("done", "task_done", `{}`)
+					call("done", "task_done", fixtureDoneArgs("version.go"))
 				}
 				sendWorkspaceToolCalls(test, writer, calls...)
 			})
@@ -320,7 +351,11 @@ func TestWorkspaceSnapshotResumeRetriesPendingFile(test *testing.T) {
 				}
 			}
 		}
-		sendWorkspaceToolCalls(test, writer, workspaceToolCall("done", "task_done", `{}`))
+		path := "a.go"
+		if pending {
+			path = "c.go"
+		}
+		sendWorkspaceToolCalls(test, writer, workspaceToolCall("done", "task_done", fixtureDoneArgs(path)))
 	})
 	run := func(flags ...string) (jsonOutput, error) {
 		test.Helper()
@@ -544,7 +579,7 @@ func TestWorkspaceSelectionAcrossCommands(t *testing.T) {
 						return
 					}
 				}
-				sendWorkspaceToolCalls(t, w, workspaceToolCall("done", "task_done", `{}`))
+				sendWorkspaceToolCalls(t, w, workspaceToolCall("done", "task_done", fixtureDoneArgs("added.go", "tracked.go")))
 			})
 			output := filepath.Join(t.TempDir(), "result.json")
 			run := func(target any, flags ...string) {
@@ -636,7 +671,7 @@ func TestStandaloneWorkspaceMutation(t *testing.T) {
 					}
 					sendWorkspaceToolCalls(t, w, workspaceToolCall("comment", "code_comment", fmt.Sprintf(`{"comments":[{"path":"version.go","content":"Check the value.","existing_code":%q}]}`, value)))
 				default:
-					sendWorkspaceToolCalls(t, w, workspaceToolCall("done", "task_done", `{}`))
+					sendWorkspaceToolCalls(t, w, workspaceToolCall("done", "task_done", fixtureDoneArgs("version.go")))
 				}
 			})
 			output := filepath.Join(t.TempDir(), "result.json")
@@ -711,15 +746,15 @@ func TestWorkspaceToolsReachModelAndManifest(test *testing.T) {
 				finish := "stop"
 				if len(body.Tools) > 0 {
 					finish = "tool_calls"
-					calls := []llm.ToolCall{{ID: "done", Type: "function", Function: llm.FunctionCall{Name: "task_done", Arguments: `{}`}}}
+					calls := []llm.ToolCall{{ID: "done", Type: "function", Function: llm.FunctionCall{Name: "task_done", Arguments: fixtureDoneArgs("version.go")}}}
 					if !called {
 						called = true
 						calls = []llm.ToolCall{
-							{ID: "old-read", Type: "function", Function: llm.FunctionCall{Name: "file_read", Arguments: `{"file_path":"version.go","side":"old"}`}},
-							{ID: "old-search", Type: "function", Function: llm.FunctionCall{Name: "code_search", Arguments: `{"search_text":"Value","side":"old"}`}},
-							{ID: "old-find", Type: "function", Function: llm.FunctionCall{Name: "file_find", Arguments: `{"query_name":"version.go","side":"old"}`}},
-							{ID: "new-read", Type: "function", Function: llm.FunctionCall{Name: "file_read", Arguments: `{"file_path":"version.go"}`}},
-							{ID: "literal-miss", Type: "function", Function: llm.FunctionCall{Name: "code_search", Arguments: `{"search_text":"Value|Missing","file_patterns":["version.go"]}`}},
+							workspaceToolCall("old-read", "file_read", `{"file_path":"version.go","side":"old"}`),
+							workspaceToolCall("old-search", "code_search", `{"search_text":"Value","side":"old"}`),
+							workspaceToolCall("old-find", "file_find", `{"query_name":"version.go","side":"old"}`),
+							workspaceToolCall("new-read", "file_read", `{"file_path":"version.go"}`),
+							workspaceToolCall("literal-miss", "code_search", `{"search_text":"Value|Missing","file_patterns":["version.go"]}`),
 						}
 					}
 					message["tool_calls"] = calls

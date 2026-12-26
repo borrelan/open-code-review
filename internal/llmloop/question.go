@@ -27,9 +27,9 @@ func reviewDecision(task Task) string {
 	var scoped, canFinish bool
 	for _, def := range task.ToolDefs {
 		canFinish = canFinish || def.Function.Name == finish
-		if def.Function.Name == "evidence_read" {
-			props, _ := def.Function.Parameters["properties"].(map[string]any)
-			_, scoped = props[questionField].(questionSchema)
+		props, _ := def.Function.Parameters["properties"].(map[string]any)
+		if _, ok := props[questionField].(questionSchema); ok {
+			scoped = true
 		}
 	}
 	if !scoped || !canFinish {
@@ -40,8 +40,8 @@ func reviewDecision(task Task) string {
 
 // ReviewTools keeps the model's investigation contract separate from provider
 // arguments. The shared catalog also serves scan, planning and restricted turns.
-func ReviewTools(defs []llm.ToolDef) []llm.ToolDef {
-	if !slices.ContainsFunc(defs, func(d llm.ToolDef) bool { return d.Type == "function" && d.Function.Name == "evidence_read" }) {
+func ReviewTools(defs []llm.ToolDef, scoped bool) []llm.ToolDef {
+	if !scoped {
 		return defs
 	}
 	out := slices.Clone(defs)
@@ -64,6 +64,7 @@ func ReviewTools(defs []llm.ToolDef) []llm.ToolDef {
 		required = append(slices.Clone(required), questionField)
 		if end, ok := props["end_line"].(map[string]any); f.Name == "file_read" && ok && end != nil {
 			end = maps.Clone(end)
+			end["minimum"] = 1
 			end["description"] = "Required inclusive end line. Use the diff or search hits to request the relevant function or block. Expand to the whole owner when necessary."
 			props["end_line"] = end
 			if !slices.Contains(required, any("end_line")) {
@@ -94,8 +95,11 @@ func providerCall(def llm.FunctionDef, call llm.ToolCall) (llm.ToolCall, string)
 	if json.Unmarshal([]byte(call.Function.Arguments), &args) != nil || json.Unmarshal(args[questionField], &question) != nil || strings.TrimSpace(question) == "" {
 		return call, "Error: supply review_question identifying a material missing fact, or submit the supported review."
 	}
-	if def.Name == "file_read" && props["end_line"] != nil && (args["end_line"] == nil || string(args["end_line"]) == "null") {
-		return call, "Error: supply end_line for the relevant source range. Expand as needed."
+	if def.Name == "file_read" && props["end_line"] != nil {
+		var end int64
+		if json.Unmarshal(args["end_line"], &end) != nil || end < 1 {
+			return call, "Error: supply a positive end_line for the relevant source range. Expand as needed."
+		}
 	}
 	if def.Name == "code_search" && props["use_perl_regexp"] != nil {
 		switch string(args["use_perl_regexp"]) {

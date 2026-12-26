@@ -642,7 +642,7 @@ func TestManifestScopedCommentsCannotSubstituteForAssessments(t *testing.T) {
 	diffs := []model.Diff{{OldPath: "a.go", NewPath: "a.go", Diff: "+a", Insertions: 1}}
 	base := newManifestFlowAgent(t, diffs, nil)
 	args := base.args
-	args.MainToolDefs = append(args.MainToolDefs, llm.ToolDef{Type: "function", Function: llm.FunctionDef{Name: "evidence_read"}})
+	args.ScopedGroups = true
 	args.CommentCollector.Add(model.LlmComment{Path: "a.go", Content: "provisional finding"})
 	a := New(args)
 	a.diffs = diffs

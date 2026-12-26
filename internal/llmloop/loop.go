@@ -410,7 +410,7 @@ func (r *Runner) runMainTask(ctx context.Context, messages []llm.Message, taskKe
 		}
 
 		var results []ToolCallResult
-		taskCompleted := false
+		var batch toolBatch
 		hasValidResult := false
 
 		// Capture the model's native reasoning content for this turn. Models
@@ -419,17 +419,17 @@ func (r *Runner) runMainTask(ctx context.Context, messages []llm.Message, taskKe
 		thinking := resp.ReasoningContent()
 		for _, call := range calls {
 			cp := r.executeTool(ctx, request.Tools, taskKey, call, rec, thinking)
+			batch.observe(cp.Action)
 			if cp.Action == Fail {
 				return false, StopNone, fmt.Errorf("task failed: %s", cp.Content)
-			} else if cp.Action == Complete {
+			} else if cp.Action == Complete || cp.Action == CompleteReview {
 				results = append(results, ToolCallResult{
 					ToolCallID: call.ID,
 					Name:       call.Function.Name,
 					Result:     cp.Content,
 				})
-				taskCompleted = true
 			} else if cp.Content != "" {
-				results = append(results, ToolCallResult{Receipt: cp.Receipt,
+				results = append(results, ToolCallResult{Receipt: cp.Receipt, ObservedRead: cp.ObservedRead,
 					ToolCallID: call.ID,
 					Name:       call.Function.Name,
 					Result:     cp.Content,
@@ -444,7 +444,7 @@ func (r *Runner) runMainTask(ctx context.Context, messages []llm.Message, taskKe
 			}
 		}
 
-		if taskCompleted {
+		if batch.complete() {
 			return true, StopNone, nil
 		}
 		if !hasValidResult {
@@ -581,17 +581,37 @@ func (r *Runner) runGraceRound(ctx context.Context, messages []llm.Message, task
 		return false, stop, nil
 	}
 
-	// Any explicit failure keeps the round incomplete, even if another tool
-	// in the same response reported completion.
-	completed := false
-	failed := false
+	var batch toolBatch
 	thinking := resp.ReasoningContent()
 	for _, call := range calls {
 		checkpoint := r.executeTool(ctx, request.Tools, taskKey, call, rec, thinking)
-		completed = completed || checkpoint.Action == Complete
-		failed = failed || checkpoint.Action == Fail
+		batch.observe(checkpoint.Action)
 	}
-	return completed && !failed, stop, nil
+	return batch.complete(), stop, nil
+}
+
+// A scoped review cannot rely on evidence returned in the very turn that
+// claims completion. Only accepted comments may accompany its single DONE.
+type toolBatch struct {
+	completions             int
+	scoped, pending, failed bool
+}
+
+func (b *toolBatch) observe(action ToolAction) {
+	switch action {
+	case Complete, CompleteReview:
+		b.completions++
+		b.scoped = b.scoped || action == CompleteReview
+	case Fail:
+		b.failed = true
+	case CommentAccepted:
+	default:
+		b.pending = true
+	}
+}
+
+func (b toolBatch) complete() bool {
+	return !b.failed && b.completions > 0 && (!b.scoped || (b.completions == 1 && !b.pending))
 }
 
 // addNextMessage extends the conversation with the assistant message and
@@ -610,7 +630,7 @@ func (r *Runner) addNextMessage(ctx context.Context, assistantContent string, to
 		message.ToolReceipt = rs.Receipt
 		next = append(next, message)
 	}
-	if slices.ContainsFunc(results, func(rs ToolCallResult) bool { return rs.Receipt != "" }) {
+	if slices.ContainsFunc(results, func(rs ToolCallResult) bool { return rs.ObservedRead }) {
 		if decision := reviewDecision(r.task); decision != "" {
 			next = append(next, llm.NewTextMessage("user", decision))
 		}

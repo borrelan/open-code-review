@@ -182,7 +182,9 @@ report with new commit arguments does not make the report current.
 OCR rejects malformed, oversized or mismatched bundles before inference. Evidence
 is supported for commit and range reviews; workspace reviews have no comparable
 immutable head. Changing or removing the supplied evidence changes the existing
-rule identity used for resume admission.
+rule identity used for resume admission. The same identity includes the effective
+review rounds, Main and planning instructions, and active filter. An unfiltered
+checkpoint cannot satisfy a request for filtered review.
 
 Grouping receives evidence before its first model request. Review and optional
 planning receive findings for their own files, tool execution
@@ -194,15 +196,39 @@ The full selected diff remains part of model review.
 Evidence fits within the remaining prompt capacity. When no evidence context can
 fit, OCR keeps the complete diff and reports a `local_evidence_omitted` warning.
 
-With evidence enabled, the reviewer identifies the open question behind each
+In a CLI review, the reviewer identifies the open question behind each
 read and explicitly chooses literal or regex search. For scattered edits in
 small files, Main can also receive the complete selected file from the pinned
-head. Analysis can cite a preloaded observation of the authorized diffs when
+head even without an analyzer bundle. OCR uses the already parsed source and
+keeps the complete diff. Analysis can cite a preloaded observation of the authorized diffs when
 the complete observation fits. Larger comparisons retain the existing tools.
+
+The list of other changed files is for navigation. If it would exceed 12 KiB,
+OCR lists whole entries from the group's directories and reports how many
+other paths were omitted. This changes neither the file selection nor the
+diffs reviewed in each group. Above the local relationship graph's capacity,
+OCR uses same-directory groups when a model partition is unavailable,
+including when the indices alone exceed the configured completion capacity.
+Explicit per-file selection, rendered prompt checks and the group size limit
+still apply. The coverage manifest includes tracked paths excluded by the
+provider directory and Git ignore rules, with reasons and no source bodies.
+Successful source reads prompt a decision
+even when their results are too short to need a compact replay receipt.
 
 To finish a group, Main returns one assessment for each selected path. OCR
 checks path coverage, not the accuracy of the model's judgment. A provisional
 comment from an unfinished group cannot mark the file complete for resume.
+Submit completion once after examining the requested evidence. Only accepted
+comments can accompany completion. A pending read or invalid tool call requires
+another decision and cannot complete the group on the final turn.
+
+When a closed commit or range review records a failed file, a compatible
+resume can recover the last requested range on each side for that exact
+path and diff fingerprint. OCR reads those ranges again through the active
+native comparison reader. The existing group context limit applies. The
+parent's tool output, comments and proposed verdict supply no retry evidence.
+The reviewer still receives the full diff and must assess the file again.
+A missing final manifest still prevents resume.
 
 ## Structural follow-up searches
 

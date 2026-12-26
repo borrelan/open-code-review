@@ -15,6 +15,7 @@ import (
 )
 
 type Deps struct {
+	ScopedGroups      bool
 	LLMClient         llm.LLMClient
 	Model             string
 	Template          template.Template
@@ -70,7 +71,7 @@ type Runner struct {
 }
 
 func NewRunner(deps Deps) *Runner {
-	defs, assessmentsEnabled := assessmentToolDefs(deps.MainToolDefs)
+	defs, assessmentsEnabled := assessmentToolDefs(deps.MainToolDefs, deps.ScopedGroups)
 	deps.MainToolDefs = defs
 	finalInstructions := "Your review budget is exhausted. This is your FINAL round. You may ONLY:\n" +
 		"- Call code_comment to submit any findings you have identified but not yet reported.\n" +
@@ -94,20 +95,24 @@ func NewRunner(deps Deps) *Runner {
 		NewRequestMeta:  deps.NewRequestMeta,
 		MaxTokensBudget: deps.MaxTokensBudget,
 	}, llmloop.Task{
-		ToolDefs: llmloop.ReviewTools(deps.MainToolDefs),
+		ToolDefs: llmloop.ReviewTools(deps.MainToolDefs, assessmentsEnabled),
 		ExecuteTool: func(ctx context.Context, key string, call llm.ToolCall, record *session.TaskRecord, thinking string) llmloop.ToolOutcome {
 			checkpoint := runner.executeToolCall(ctx, key, call, record, thinking)
+			content := checkpoint.Data
 			action := llmloop.Continue
 			if checkpoint.Failed {
 				action = llmloop.Fail
 			} else if checkpoint.Completed {
 				action = llmloop.Complete
-			}
-			content := checkpoint.Data
-			if action == llmloop.Complete {
 				content = "Task completed successfully."
+				if paths, _ := ctx.Value(assessmentPathsKey{}).([]string); len(paths) > 0 {
+					action = llmloop.CompleteReview
+					content = "Review this batch's tool results, correct any errors and submit task_done once with all assessments. Do not repeat accepted comments."
+				}
+			} else if checkpoint.CommentAccepted {
+				action = llmloop.CommentAccepted
 			}
-			return llmloop.ToolOutcome{Content: content, Action: action, Receipt: checkpoint.Receipt}
+			return llmloop.ToolOutcome{Content: content, Action: action, Receipt: checkpoint.Receipt, ObservedRead: checkpoint.ObservedRead}
 		},
 		MaxRounds:            deps.Template.MaxToolRequestTimes,
 		MaxContextTokens:     deps.Template.MaxTokens,
@@ -125,23 +130,17 @@ func NewRunner(deps Deps) *Runner {
 	return runner
 }
 
-func assessmentToolDefs(defs []llm.ToolDef) ([]llm.ToolDef, bool) {
-	hasEvidence, hasDone := false, false
-	for _, def := range defs {
-		if def.Type != "function" {
-			continue
-		}
-		hasEvidence = hasEvidence || def.Function.Name == "evidence_read"
-		hasDone = hasDone || def.Function.Name == "task_done"
-	}
-	if !hasEvidence || !hasDone {
+func assessmentToolDefs(defs []llm.ToolDef, scoped bool) ([]llm.ToolDef, bool) {
+	if !scoped {
 		return defs, false
 	}
 	out := append([]llm.ToolDef(nil), defs...)
+	enabled := false
 	for i := range out {
-		if out[i].Function.Name != "task_done" {
+		if out[i].Type != "function" || out[i].Function.Name != "task_done" {
 			continue
 		}
+		enabled = true
 		params := maps.Clone(out[i].Function.Parameters)
 		if params == nil {
 			params = map[string]any{"type": "object"}
@@ -172,9 +171,9 @@ func assessmentToolDefs(defs []llm.ToolDef) ([]llm.ToolDef, bool) {
 		params["properties"] = properties
 		out[i].Function.Parameters = params
 		out[i].Function.RawDefinition = nil
-		out[i].Function.Description += " For scoped review groups, DONE requires assessments for every selected path; FAILED remains available when review cannot complete."
+		out[i].Function.Description += " For scoped review groups, DONE requires assessments for every selected path. Submit it once, after receiving all requested evidence. Only code_comment may accompany it; FAILED remains available when review cannot complete."
 	}
-	return out, true
+	return out, enabled
 }
 
 // RequiresAssessments reports whether scoped completion needs a disposition

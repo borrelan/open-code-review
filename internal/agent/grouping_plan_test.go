@@ -4,6 +4,7 @@
 package agent
 
 import (
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -306,6 +307,53 @@ func TestGroupingFileMentionsAreHints(t *testing.T) {
 			got := groupDiffs(t.Context(), files, client, "fake", groupingSkipTemplate(2, 200), 10000, nil)
 			if !client.called || len(got.groups) != 2 || !strings.Contains(client.gotReq.Messages[0].ExtractText(), "[0] mentions a file matching [1]") {
 				t.Fatalf("a file mention should inform the model, not merge files: %+v", got.groups)
+			}
+		})
+	}
+}
+
+func TestLargeGroupingFallback(t *testing.T) {
+	files := makeBudgetDiffs(maxEvidenceFiles + 1)
+	for i := range files {
+		name := fmt.Sprintf("dir%d/file%d.go", i%2, i)
+		files[i].NewPath, files[i].OldPath = name, name
+	}
+	for _, tc := range []struct {
+		name               string
+		prompt, completion int
+		wantCall, perFile  bool
+	}{
+		{"prompt overflow", 3000, 16000, false, false},
+		{"output overflow", 200000, 100, false, false},
+		{"provider failure", 200000, 16000, true, false},
+		{"configured per file", 200000, 16000, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tpl := groupingSkipTemplate(4, 200)
+			tpl.MaxCompletionTokens = tc.completion
+			if tc.perFile {
+				tpl.GroupingMinFiles = len(files) + 1
+				tpl.GroupingBundleLineThreshold = 0
+			}
+			client := &fakeGroupingClient{}
+			result := groupDiffs(t.Context(), files, client, "fake", tpl, tc.prompt, &groupingSessionOpts{promptFits: func(group []model.Diff) bool { return len(group) <= 4 }})
+			if client.called != tc.wantCall || tc.perFile && len(result.groups) != len(files) || !tc.perFile && len(result.groups) >= len(files)/2 {
+				t.Fatalf("called=%v groups=%d", client.called, len(result.groups))
+			}
+			seen := map[string]bool{}
+			for _, g := range result.groups {
+				if len(g.Diffs) == 0 || len(g.Diffs) > 4 {
+					t.Fatal("rendered group size", len(g.Diffs))
+				}
+				for _, f := range g.Diffs {
+					if seen[f.NewPath] || profile(f.NewPath).dir != profile(g.Diffs[0].NewPath).dir {
+						t.Fatal("duplicate or mixed directories", f.NewPath)
+					}
+					seen[f.NewPath] = true
+				}
+			}
+			if len(seen) != len(files) {
+				t.Fatal("lost files", len(seen))
 			}
 		})
 	}

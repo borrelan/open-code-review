@@ -275,38 +275,25 @@ func executeReviewContext(ctx context.Context, opts reviewOptions) (retErr error
 	planToolDefs = append(planToolDefs, mcpToolDefs...)
 	mainToolDefs = append(mainToolDefs, mcpToolDefs...)
 
-	ag := agent.New(agent.Args{
-		AnalysisEnabled:       opts.analysis,
-		RepoDir:               cc.RepoDir,
-		From:                  opts.from,
-		To:                    opts.to,
-		Commit:                opts.commit,
-		ReviewMode:            reviewModeFromOptions(opts),
-		Template:              *cc.Template,
-		SystemRule:            cc.Resolver,
-		FileFilter:            cc.FileFilter,
-		LLMClient:             rt.Client,
-		RetryCollector:        rt.RetryCollector,
-		Tools:                 tools,
-		PlanToolDefs:          planToolDefs,
-		MainToolDefs:          mainToolDefs,
-		CommentCollector:      rt.Collector,
-		CommentWorkerPool:     agent.NewCommentWorkerPool(opts.concurrency),
-		MaxConcurrency:        opts.concurrency,
-		ConcurrentTaskTimeout: opts.concurrentTaskTimeout,
-		Model:                 rt.Model,
-		Provider:              rt.Provider,
-		EndpointSource:        rt.Source,
-		Background:            opts.background,
-		LocalEvidence:         opts.evidenceBundle(),
-		GitRunner:             cc.GitRunner,
-		Resume:                resumeState,
-		SealedInput:           codeTools.resolution,
-		WorkspaceSnapshot:     snapshot,
-		MaxTokensBudget:       int64(opts.maxTokensBudget),
-		SkipFilter:            opts.noFilter,
-		RuntimeConfig:         rt.RuntimeConfig,
-	})
+	args := reviewInputArgs(cc, opts, codeTools)
+	args.AnalysisEnabled = opts.analysis
+	args.LLMClient = rt.Client
+	args.RetryCollector = rt.RetryCollector
+	args.Tools = tools
+	args.PlanToolDefs = planToolDefs
+	args.MainToolDefs = mainToolDefs
+	args.CommentCollector = rt.Collector
+	args.CommentWorkerPool = agent.NewCommentWorkerPool(opts.concurrency)
+	args.MaxConcurrency = opts.concurrency
+	args.ConcurrentTaskTimeout = opts.concurrentTaskTimeout
+	args.Model = rt.Model
+	args.Provider = rt.Provider
+	args.EndpointSource = rt.Source
+	args.Background = opts.background
+	args.Resume = resumeState
+	args.MaxTokensBudget = int64(opts.maxTokensBudget)
+	args.RuntimeConfig = rt.RuntimeConfig
+	ag := agent.New(args)
 
 	closeRaw := bindRawWriter(rt.RawHolder, cc.RepoDir, ag.Session())
 	defer closeRaw()
@@ -494,6 +481,29 @@ func loadReviewResumeState(repoDir string, opts reviewOptions) (*session.ResumeS
 	return state, nil
 }
 
+// Review and resume must agree on the selection and the completion policy,
+// including runs where no analyzer bundle is available.
+func reviewInputArgs(cc *commonContext, opts reviewOptions, setup *reviewCodeTools) agent.Args {
+	args := agent.Args{
+		ScopedGroups:  true,
+		SkipFilter:    opts.noFilter,
+		RepoDir:       cc.RepoDir,
+		From:          opts.from,
+		To:            opts.to,
+		Commit:        opts.commit,
+		ReviewMode:    reviewModeFromOptions(opts),
+		Template:      *cc.Template,
+		SystemRule:    cc.Resolver,
+		FileFilter:    cc.FileFilter,
+		GitRunner:     cc.GitRunner,
+		LocalEvidence: opts.evidenceBundle(),
+	}
+	if setup != nil {
+		args.SealedInput, args.WorkspaceSnapshot = setup.resolution, setup.snapshot
+	}
+	return args
+}
+
 // validateResumeIdentity rejects a resume whose input, rules, provider or model
 // no longer match the parent run.
 //
@@ -512,21 +522,7 @@ func validateResumeIdentity(ctx context.Context, cc *commonContext, opts reviewO
 	if state == nil {
 		return nil
 	}
-	args := agent.Args{
-		RepoDir:       cc.RepoDir,
-		From:          opts.from,
-		To:            opts.to,
-		Commit:        opts.commit,
-		ReviewMode:    reviewModeFromOptions(opts),
-		Template:      *cc.Template,
-		SystemRule:    cc.Resolver,
-		FileFilter:    cc.FileFilter,
-		GitRunner:     cc.GitRunner,
-		LocalEvidence: opts.evidenceBundle(),
-	}
-	if setup != nil {
-		args.SealedInput, args.WorkspaceSnapshot = setup.resolution, setup.snapshot
-	}
+	args := reviewInputArgs(cc, opts, setup)
 	sealed, err := agent.ResolveIdentity(ctx, args)
 	if err != nil {
 		return fmt.Errorf("resolve current input identity: %w", err)

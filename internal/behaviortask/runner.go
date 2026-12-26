@@ -122,7 +122,7 @@ func NewRunner(ctx context.Context, deps Deps, input Input) (*Runner, error) {
 		definitions = slices.DeleteFunc(definitions, func(definition llm.ToolDef) bool { return definition.Function.Name == "evidence_read" })
 	}
 	runner := &Runner{code: code, deps: deps, contexts: slices.Clone(input.Contexts), schemas: map[string]*jsonschema.Resolved{}, submissionStatus: "not_submitted"}
-	reviewTools := llmloop.ReviewTools(definitions)
+	reviewTools := llmloop.ReviewTools(definitions, deps.LocalEvidence != nil)
 	toolJSON, err := json.Marshal(reviewTools)
 	if err != nil {
 		return nil, err
@@ -533,8 +533,8 @@ func (runner *Runner) recordObservation(observation Observation) (llmloop.ToolOu
 	if observation.ErrorClass != "" {
 		runner.loop.RecordWarning("observation_error", runner.store.items[len(runner.store.items)-1].ID, observation.ErrorClass)
 	}
-	outcome := llmloop.ToolOutcome{Content: content}
-	if len(content) > inlineObservationBytes && observation.ErrorClass == "" && observation.ToolName != "context_read" {
+	outcome := llmloop.ToolOutcome{Content: content, ObservedRead: observation.ErrorClass == "" && observation.ToolName != "context_read"}
+	if len(content) > inlineObservationBytes && outcome.ObservedRead {
 		outcome.Receipt = runner.store.items[len(runner.store.items)-1].receipt(observation.ReturnedContent)
 	}
 	return outcome, nil

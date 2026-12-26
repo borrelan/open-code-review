@@ -25,20 +25,22 @@ func TestDecisionAfterEvidenceBatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct{ name, receipt, want string }{
-		{"review", "source", "task_done"}, {"analysis", "obs", "submit_analysis"},
-		{"legacy", "source", ""}, {"error", "", ""},
+		{"review", "source", "task_done"}, {"plain review", "source", "task_done"}, {"analysis", "obs", "submit_analysis"},
+		{"legacy", "source", ""}, {"error", "", ""}, {"small", "", "task_done"}, {"receipt only", "source", ""},
 	} {
 		task := testTask()
-		task.ToolDefs = ReviewTools(defs[:3])
+		task.ToolDefs = ReviewTools(defs[:3], true)
 		if tc.name == "analysis" {
 			task.MainTaskType = session.AnalysisTask
-			task.ToolDefs = ReviewTools(defs)
+			task.ToolDefs = ReviewTools(defs, true)
+		} else if tc.name == "plain review" {
+			task.ToolDefs = ReviewTools([]llm.ToolDef{defs[0], defs[2]}, true)
 		} else if tc.name == "legacy" {
 			task.ToolDefs = defs[:1]
 		}
 		r := NewRunner(Deps{}, task)
 		var messages []llm.Message
-		results := []ToolCallResult{{ToolCallID: "a", Result: "untrusted", Receipt: tc.receipt}, {ToolCallID: "b", Result: "other"}}
+		results := []ToolCallResult{{ToolCallID: "a", Result: "untrusted", Receipt: tc.receipt, ObservedRead: tc.name != "error" && tc.name != "receipt only"}, {ToolCallID: "b", Result: "other"}}
 		calls := []llm.ToolCall{{ID: "a"}, {ID: "b"}}
 		if r.addNextMessage(t.Context(), "", calls, llm.NativeTurn{}, "", results, &messages, "group", &compressionState{}) != StopNone || len(messages) < 3 || messages[1].ToolCallID != "a" || messages[2].ToolCallID != "b" || messages[1].ExtractText() != "untrusted" {
 			t.Fatal("changed tool pairing")
@@ -62,7 +64,7 @@ func TestReviewSearchMode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	scoped := ReviewTools(defs)[0].Function
+	scoped := ReviewTools(defs, true)[0].Function
 	required, _ := json.Marshal(scoped.Parameters["required"])
 	if !strings.Contains(string(required), "use_perl_regexp") || !strings.Contains(string(required), "search_text") {
 		t.Fatal(string(required))
@@ -97,10 +99,10 @@ func TestReviewQuestions(t *testing.T) {
 		t.Fatal(err)
 	}
 	before, _ := json.Marshal(defs)
-	if !reflect.DeepEqual(ReviewTools(defs[:2]), defs[:2]) {
+	if !reflect.DeepEqual(ReviewTools(defs[:2], false), defs[:2]) {
 		t.Fatal("modified plain task")
 	}
-	scoped := ReviewTools(defs)
+	scoped := ReviewTools(defs, true)
 	after, _ := json.Marshal(defs)
 	if string(before) != string(after) || !reflect.DeepEqual(scoped[1], defs[1]) {
 		t.Fatal("modified shared schema or completion")
@@ -137,6 +139,12 @@ func TestReviewQuestions(t *testing.T) {
 	const open = `{"file_path":"domain.go","review_question":"Does this throw?"}`
 	if !strings.Contains(run(open, scoped).Content, "end_line") || calls != 0 {
 		t.Fatal("unintentional open-ended read dispatched")
+	}
+	for _, end := range []string{"0", "-1", "null", "1.5", `"0"`} {
+		invalid := strings.TrimSuffix(open, "}") + `,"end_line":` + end + "}"
+		if !strings.Contains(run(invalid, scoped).Content, "end_line") || calls != 0 {
+			t.Fatal(invalid)
+		}
 	}
 	if _, msg := providerCall(defs[0].Function, llm.ToolCall{Function: llm.FunctionCall{Arguments: open}}); msg != "" {
 		t.Fatal("legacy range changed")

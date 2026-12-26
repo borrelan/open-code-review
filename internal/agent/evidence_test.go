@@ -65,7 +65,16 @@ func TestSelectedContextOnlyForPinnedScatteredChanges(t *testing.T) {
 	if got := a.appendSelectedContext(messages, files); len(got) != 2 || !strings.Contains(got[1].ExtractText(), "FULL_CONTENT") || got[0].ExtractText() != patch {
 		t.Fatalf("missing context: %v", got)
 	}
-	for _, variant := range []string{"workspace", "missing", "protected", "excluded", "oversize", "single", "new", "no-room", "binary", "wrong-ref"} {
+	plain := &Agent{args: a.args, inputResolution: *a.args.SealedInput}
+	plain.args.LocalEvidence = nil
+	plain.args.ScopedGroups = true
+	for _, mode := range []string{session.ReviewModeRange, session.ReviewModeCommit} {
+		plain.args.ReviewMode = mode
+		if got := plain.appendSelectedContext(messages, files); len(got) != 2 || !strings.Contains(got[1].ExtractText(), "FULL_CONTENT") {
+			t.Errorf("missing pinned %s context", mode)
+		}
+	}
+	for _, variant := range []string{"workspace", "missing", "unsealed", "moved", "unresolved", "protected", "excluded", "oversize", "single", "new", "no-room", "binary", "wrong-ref"} {
 		ctx := &Agent{args: a.args}
 		d := files[0]
 		switch variant {
@@ -73,6 +82,14 @@ func TestSelectedContextOnlyForPinnedScatteredChanges(t *testing.T) {
 			ctx.args.ReviewMode = session.ReviewModeWorkspace
 		case "missing":
 			ctx.args.LocalEvidence = nil
+		case "unsealed", "moved", "unresolved":
+			ctx.args = plain.args
+			if variant == "unsealed" {
+				ctx.args.SealedInput = nil
+			}
+			if variant == "moved" {
+				ctx.inputResolution.ResolvedHead = strings.Repeat("a", 40)
+			}
 		case "protected":
 			d.NewPath = ".env.example"
 		case "excluded":
@@ -108,10 +125,47 @@ func TestLocalEvidenceParticipatesInResumeRuleIdentity(t *testing.T) {
 	}
 }
 
+func TestScopedResumeUsesEffectiveReviewPolicy(t *testing.T) {
+	conversation := func(text string) *template.LlmConversation {
+		return &template.LlmConversation{Messages: []template.ChatMessage{{Role: "system", Content: text}}}
+	}
+	args := Args{ScopedGroups: true, Template: template.Template{MainTask: *conversation("main"), PlanTask: conversation("plan"), ReviewFilterTask: conversation("filter")}}
+	digest := func(args Args) string { return (&Agent{args: args}).ruleConfigSHA256() }
+	for _, tc := range []string{"main", "plan", "filter", "skip", "rounds", "runtime"} {
+		changed := args
+		switch tc {
+		case "main":
+			changed.Template.MainTask = *conversation("different")
+		case "plan":
+			changed.Template.PlanTask = nil
+		case "filter":
+			changed.Template.ReviewFilterTask = conversation("different")
+		case "skip":
+			changed.SkipFilter = true
+		case "rounds":
+			changed.Template.MaxReviewRounds = 2
+		case "runtime":
+			changed.MaxConcurrency = 9
+			changed.Template.MaxTokens = 100000
+		}
+		if (digest(changed) == digest(args)) != (tc == "runtime") {
+			t.Errorf("unexpected identity for %s", tc)
+		}
+	}
+	args.SkipFilter = true
+	skipped := digest(args)
+	args.Template.ReviewFilterTask = nil
+	if digest(args) != skipped {
+		t.Fatal("inactive filter changed resume identity")
+	}
+}
+
 type handoffClient struct {
-	requests  []string
-	reconcile bool
-	retract   bool
+	assessed      bool
+	invalidFilter bool
+	requests      []string
+	reconcile     bool
+	retract       bool
 }
 
 func (c *handoffClient) CompletionsWithCtx(_ context.Context, req llm.ChatRequest) (*llm.ChatResponse, error) {
@@ -121,13 +175,19 @@ func (c *handoffClient) CompletionsWithCtx(_ context.Context, req llm.ChatReques
 	}
 	c.requests = append(c.requests, b.String())
 	name, args := "task_done", "{}"
+	if c.assessed {
+		args = `{"state":"DONE","assessments":[{"path":"example.go","assessment":"PRIOR_CHECK: traced the guard to its caller."}]}`
+	}
 	switch len(c.requests) {
 	case 1:
 		name, args = "file_read_diff", `{"path_array":["caller.go"]}`
 	case 2:
 		name, args = "code_comment", `{"comments":[{"path":"example.go","content":"guard missing at caller"}]}`
 	case 4:
-		name = "approve_all_comments"
+		name, args = "approve_all_comments", "{}"
+		if c.invalidFilter {
+			name = "file_read"
+		}
 	case 5:
 		if c.reconcile || c.retract {
 			name, args = "file_read_diff", `{"path_array":["guard.go"]}`
@@ -164,7 +224,7 @@ func newHandoffAgent(t *testing.T, mode string, client *handoffClient, rounds in
 		defs = append(defs, llm.ToolDef{Type: "function", Function: llm.FunctionDef{Name: name}})
 	}
 	a := New(Args{
-		MainToolDefs: defs, ReviewMode: mode,
+		MainToolDefs: defs, ReviewMode: mode, ScopedGroups: client.assessed,
 		SealedInput: &diff.InputResolution{ResolvedHead: strings.Repeat("b", 40), ResolvedBase: strings.Repeat("a", 40)},
 		Model:       "fake", Template: tpl, LLMClient: client, Tools: reg, CommentCollector: collector,
 		SystemRule: &rules.SystemRule{DefaultRule: "RULE_PROOF"}, LocalEvidence: testLocalEvidence(t, "LOCAL_PROOF"),
@@ -189,6 +249,11 @@ func TestGroupReadHandoff(t *testing.T) {
 					t.Fatalf("request %d: %s", i, msg)
 				}
 			}
+			filter := client.requests[3]
+			decision := strings.LastIndex(filter, "filter ")
+			if decision < 0 || strings.LastIndex(filter, "RULE_PROOF") > decision || strings.LastIndex(filter, "LOCAL_PROOF") > decision || strings.LastIndex(filter, "CALLER_PROOF") > decision {
+				t.Error("supplemental evidence displaced the final filter decision")
+			}
 			if !strings.Contains(client.requests[3], "RULE_PROOF") || !strings.Contains(client.requests[3], "guard missing") || strings.Contains(client.requests[0], "CALLER_PROOF") {
 				t.Fatal(client.requests)
 			}
@@ -197,6 +262,19 @@ func TestGroupReadHandoff(t *testing.T) {
 				t.Fatalf("cross-group carryover: %v %q", err, client.requests)
 			}
 		})
+	}
+}
+
+func TestUnverifiedClaimCannotTriggerAnotherReview(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	client := &handoffClient{invalidFilter: true}
+	a, g := newHandoffAgent(t, session.ReviewModeRange, client, 2)
+	ok, stop, err := a.executeGroupSubtask(t.Context(), g)
+	if err != nil || stop != nil || !ok || len(client.requests) != 4 {
+		t.Fatalf("completed=%v stop=%v err=%v calls=%d", ok, stop, err, len(client.requests))
+	}
+	if len(a.args.CommentCollector.Comments()) != 1 || len(a.Warnings()) != 1 || a.Warnings()[0].Type != "review_filter_unavailable" {
+		t.Fatal("candidate and validation warning must survive")
 	}
 }
 
@@ -226,5 +304,36 @@ func TestGroupFilterReconcilesPriorClaim(t *testing.T) {
 		if len(got) != 2 || got[0].Content != "pregroup finding" || !strings.Contains(got[1].Content, "misses negative") || strings.Contains(next, "guard missing") || !strings.Contains(next, "misses negative") {
 			t.Fatalf("survivors=%v next=%s", got, next)
 		}
+	}
+}
+
+func TestPriorAssessmentOnlyInNextPinnedMain(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	for _, mode := range []string{session.ReviewModeRange, session.ReviewModeCommit, session.ReviewModeWorkspace} {
+		client := &handoffClient{assessed: true}
+		a, g := newHandoffAgent(t, mode, client, 2)
+		ok, stop, err := a.executeGroupSubtask(t.Context(), g)
+		if !ok || stop != nil || err != nil || len(client.requests) != 5 {
+			t.Fatalf("%s: completed=%v stop=%v err=%v calls=%d", mode, ok, stop, err, len(client.requests))
+		}
+		for i, msg := range client.requests {
+			want := i == 4 && mode != session.ReviewModeWorkspace
+			if strings.Contains(msg, "PRIOR_CHECK") != want || !strings.Contains(msg, "FULL_DIFF") {
+				t.Errorf("%s request %d wrong assessment or missing diff", mode, i)
+			}
+		}
+	}
+}
+
+func TestUnverifiedScopedClaimCannotSeedResume(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	client := &handoffClient{invalidFilter: true, assessed: true}
+	a, g := newHandoffAgent(t, session.ReviewModeRange, client, 2)
+	ok, stop, err := a.executeGroupSubtask(t.Context(), g)
+	if err != nil || ok || stop == nil || stop.checkpoint == "" || len(client.requests) != 4 {
+		t.Fatalf("completed=%v stop=%v err=%v calls=%d", ok, stop, err, len(client.requests))
+	}
+	if len(a.args.CommentCollector.Comments()) != 1 || len(a.Warnings()) != 1 || a.Warnings()[0].Type != "review_filter_unavailable" {
+		t.Fatal("lost diagnostic candidate or filter warning")
 	}
 }

@@ -16,6 +16,7 @@ import (
 	"github.com/alibaba/open-code-review/internal/llm"
 	"github.com/alibaba/open-code-review/internal/llmloop"
 	"github.com/alibaba/open-code-review/internal/model"
+	"github.com/alibaba/open-code-review/internal/session"
 	"github.com/alibaba/open-code-review/internal/tool"
 )
 
@@ -238,5 +239,100 @@ func TestReadSnapshotBoundedLatestCanonicalAndOverflow(t *testing.T) {
 	}
 	if got := snapshotWire(t, tiny.Context(100)); got.Omitted != 1 || len(got.Reads) != 0 {
 		t.Fatalf("overflow count lost: %+v", got)
+	}
+}
+
+func TestRoundAssessmentBoundedAndSeparate(t *testing.T) {
+	s := NewReadSnapshot(1024)
+	s.capture(t.Context(), "file_read", map[string]any{"path": "a.go"}, "READ_PROOF")
+	before := s.Context(1024)
+	s.rememberAssessments([]map[string]string{{"path": "a.go", "assessment": "\u5b8c\u6210 PRIOR_PROOF"}})
+	if after := s.RoundContext(1024); !strings.Contains(after, "\u5b8c\u6210 PRIOR_PROOF") || !strings.Contains(after, "READ_PROOF") || s.Context(1024) != before {
+		t.Fatal(after)
+	}
+	for n := 0; n < 1024; n++ {
+		got := s.RoundContext(n)
+		if len(got) > n || (strings.Contains(got, "PRIOR") && !strings.Contains(got, "PRIOR_PROOF")) {
+			t.Fatal(n, got)
+		}
+	}
+	s.rememberAssessments(strings.Repeat("a", 1025))
+	if s.RoundContext(1024) != before {
+		t.Fatal("oversized assessment leaked or retained stale conclusions")
+	}
+}
+
+func TestManySmallFactsSurviveOneLargeSearch(t *testing.T) {
+	for _, limit := range []int{512, 2048} {
+		s := NewReadSnapshot(limit)
+		for _, q := range []string{"manifest", "source", "deck"} {
+			s.capture(t.Context(), "file_find", map[string]any{"query_name": q}, "answer "+q)
+		}
+		s.capture(t.Context(), "code_search", map[string]any{"search_text": "broad"}, strings.Repeat("x", 340))
+		before := s.Context(2048)
+		got := snapshotWire(t, s.Context(512))
+		if len(got.Reads) != 3 || got.Omitted != 1 || got.Reads[0].Result != "answer manifest" || got.Reads[2].Result != "answer deck" || s.Context(2048) != before {
+			t.Fatalf("storage=%d: %+v", limit, got)
+		}
+		if limit == 2048 && len(snapshotWire(t, before).Reads) != 4 {
+			t.Fatal("render evicted source evidence")
+		}
+	}
+}
+
+// Reproduce the distribution of many small facts and a few broad searches
+// without keeping customer files, prompts or generated responses in the suite.
+func TestRoundContextSearchPressure(t *testing.T) {
+	const capacity = 12 * 1024
+	for _, order := range []string{"broad first", "broad last", "interleaved"} {
+		t.Run(order, func(t *testing.T) {
+			s := NewReadSnapshot(capacity)
+			small := func(i int) { s.capture(t.Context(), "file_find", map[string]any{"id": i}, strings.Repeat("x", 240)) }
+			large := func(i int) { s.capture(t.Context(), "code_search", map[string]any{"id": i}, strings.Repeat("y", 8500)) }
+			if order == "broad first" {
+				for i := range 5 {
+					large(i)
+				}
+			}
+			for i := range 26 {
+				small(i)
+				if order == "interleaved" && i%5 == 4 {
+					large(i / 5)
+				}
+			}
+			if order == "broad last" {
+				for i := range 5 {
+					large(i)
+				}
+			}
+			s.rememberAssessments([]map[string]string{{"path": "example.go", "assessment": strings.Repeat("z", 1800)}})
+			raw := s.RoundContext(capacity)
+			if len(raw) > capacity || !strings.Contains(raw, "example.go") {
+				t.Fatalf("context size=%d", len(raw))
+			}
+			wire := snapshotWire(t, raw[strings.LastIndexByte(raw, '\n')+1:])
+			if len(wire.Reads) != 26 || wire.Omitted != 5 {
+				t.Fatalf("reads=%d omitted=%d", len(wire.Reads), wire.Omitted)
+			}
+			for i, read := range wire.Reads {
+				if read.Tool != "file_find" || read.Args["id"] != float64(i) || read.Result != strings.Repeat("x", 240) {
+					t.Fatalf("incorrect observation %d", i)
+				}
+			}
+		})
+	}
+}
+
+func TestRetryNeverDispatchesReplacementProvider(t *testing.T) {
+	registry := tool.NewRegistry()
+	replacement := &countingToolProvider{name: "file_read"}
+	registry.Register(replacement)
+	defs := []llm.ToolDef{{Type: "function", Function: llm.FunctionDef{Name: "file_read"}}}
+	r := NewRunner(Deps{Tools: registry, MainToolDefs: defs})
+	snapshot := NewReadSnapshot(4096)
+	span := session.RetryRange{End: 4}
+	r.RefreshFileReads(t.Context(), snapshot, "main.go", span, span)
+	if replacement.calls != 0 || snapshot.Context(4096) != "" {
+		t.Fatal("retry authorized a replacement provider")
 	}
 }

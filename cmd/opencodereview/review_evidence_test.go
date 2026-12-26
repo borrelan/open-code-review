@@ -97,6 +97,22 @@ func TestReviewConsumesEvidenceBeforeFirstModelRequest(t *testing.T) {
 	if requests.Load() != beforeResume || reused.Manifest == nil || len(reused.Manifest.Coverage.Reused) != 1 {
 		t.Fatalf("unchanged evidence did not reuse coverage: %s", resumed)
 	}
+	for _, policy := range []struct {
+		name  string
+		flags []string
+	}{
+		{"require filter", []string{"--effort", "low"}},
+		{"additional review rounds", []string{"--effort", "high", "--no-filter"}},
+		{"both", []string{"--effort", "medium"}},
+	} {
+		t.Run(policy.name, func(t *testing.T) {
+			args := append([]string{"--evidence", path, "--resume", result.SessionID, "--concurrency", "1"}, policy.flags...)
+			_, _, err := runReviewCapturingBoth(t, repo, "json", args...)
+			if err == nil || !strings.Contains(err.Error(), "rule identity changed") || requests.Load() != beforeResume {
+				t.Errorf("changed review policy admitted or contacted model: %v requests=%d", err, requests.Load())
+			}
+		})
+	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
@@ -277,5 +293,44 @@ func TestAnalysisNeverReceivesProhibitedEvidence(t *testing.T) {
 	_, stderr, err := runReviewCapturingBoth(t, repo, "json", "--evidence", path, "--analysis", "--effort", "low", "--no-filter", "--concurrency", "1")
 	if err != nil || analysisCalls.Load() != 1 {
 		t.Fatalf("Analysis evidence path not exercised: error=%v calls=%d\n%s", err, analysisCalls.Load(), stderr)
+	}
+}
+
+func TestPlainReviewNeedsAssessments(t *testing.T) {
+	repo := evidenceReviewRepo(t)
+
+	server := newFakeLLM()
+	server.markers = map[string]string{"func Value()": "example.go"}
+	var requests atomic.Int32
+	startFakeLLM(t, http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		body, err := io.ReadAll(request.Body)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		if bytes.Contains(body, []byte(`"tools"`)) && requests.Add(1) == 1 {
+			if !bytes.Contains(body, []byte(`"assessments"`)) {
+				t.Error("review request omitted assessments without an analyzer bundle")
+			}
+			if !bytes.Contains(body, []byte(`"review_question"`)) {
+				t.Error("plain review omitted the investigation contract")
+			}
+			if bytes.Contains(body, []byte(`"name":"evidence_read"`)) {
+				t.Error("unavailable tool advertised")
+			}
+		}
+		request.Body = io.NopCloser(bytes.NewReader(body))
+		server.ServeHTTP(writer, request)
+	}))
+	out, stderr, err := runReviewCapturingBoth(t, repo, "json", "--effort", "low", "--no-filter", "--concurrency", "1")
+	if err != nil {
+		t.Fatalf("review: %v\n%s", err, stderr)
+	}
+	var result jsonOutput
+	if err := json.Unmarshal([]byte(out), &result); err != nil {
+		t.Fatal(err)
+	}
+	if requests.Load() == 0 || result.Manifest == nil || result.Manifest.TerminalState != session.StateComplete || len(result.Manifest.Coverage.Completed) != 1 {
+		t.Fatalf("plain review coverage incorrect: %s", out)
 	}
 }

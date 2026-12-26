@@ -91,6 +91,20 @@ func (a *groupingAnalysis) localGroups(tpl template.Template, churn int64) ([]in
 		}
 		p.join(edge.left, edge.right, a.limit, nil)
 	}
+	// Beyond graph capacity there are no affinity edges. Preserve an
+	// explicit per-file policy, but do not turn a failed global partition
+	// into one full model conversation per file. validate still checks
+	// rendered prompts and owns the final split.
+	byDirectory := n > maxEvidenceFiles && strategy == template.GroupingViaLLM
+	if byDirectory {
+		last := make(map[string]int)
+		for id, info := range a.profiles {
+			if previous, ok := last[info.dir]; ok {
+				p.join(previous, id, a.limit, nil)
+			}
+			last[info.dir] = id
+		}
+	}
 	var groups []indexGroup
 	for id, group := range p {
 		if group.ids[0] != id {
@@ -99,6 +113,8 @@ func (a *groupingAnalysis) localGroups(tpl template.Template, churn int64) ([]in
 		label := "related changes"
 		if len(group.ids) == 1 {
 			label = a.files[id].NewPath
+		} else if byDirectory {
+			label = "same directory"
 		}
 		groups = append(groups, indexGroup{label, group.ids})
 	}

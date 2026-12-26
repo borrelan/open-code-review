@@ -52,6 +52,8 @@ func (r *Runner) executeToolCall(ctx context.Context, taskKey string, call llm.T
 				if err := validateAssessments(args["assessments"], paths); err != nil {
 					return tool.Of("Error: " + err.Error())
 				}
+				reads, _ := ctx.Value(readSnapshotKey{}).(*ReadSnapshot)
+				reads.rememberAssessments(args["assessments"])
 			}
 			return tool.Complete()
 		case "FAILED":
@@ -194,7 +196,7 @@ func (r *Runner) executeToolCall(ctx context.Context, taskKey string, call llm.T
 			})
 			telemetry.RecordToolCall(asyncCtx, toolName, time.Since(startTime), true)
 			r.resetToolFailureStreak(taskKey, t.Name())
-			return tool.Of(tool.CommentSucceed)
+			return tool.TaskCheckpoint{CommentAccepted: true, Data: tool.CommentSucceed}
 		}
 
 		resolveAndCollect(ctx)
@@ -207,7 +209,7 @@ func (r *Runner) executeToolCall(ctx context.Context, taskKey string, call llm.T
 			rec.AddToolResult(t.Name(), call.Function.Arguments, tool.CommentSucceed)
 		}
 		r.resetToolFailureStreak(taskKey, t.Name())
-		return tool.Of(tool.CommentSucceed)
+		return tool.TaskCheckpoint{CommentAccepted: true, Data: tool.CommentSucceed}
 	}
 
 	// Synchronous path for all other tools
@@ -240,7 +242,8 @@ func (r *Runner) executeToolCall(ctx context.Context, taskKey string, call llm.T
 	}
 	r.resetToolFailureStreak(taskKey, toolName)
 	checkpoint := tool.Of(result)
-	if reads != nil && observed && len(result) > 2048 && ctx.Err() == nil {
+	checkpoint.ObservedRead = observed && ctx.Err() == nil
+	if reads != nil && checkpoint.ObservedRead && len(result) > 2048 {
 		checkpoint.Receipt = readReceipt(result)
 	}
 	return checkpoint

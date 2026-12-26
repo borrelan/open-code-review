@@ -293,10 +293,10 @@ func withCurrentWorkspaceRules(t *testing.T, repo string, checkpoint []byte) []b
 		t.Fatal(err)
 	}
 	defer setup.snapshot.Close()
-	sealed, err := agent.ResolveIdentity(t.Context(), agent.Args{
-		RepoDir: repo, WorkspaceSnapshot: setup.snapshot, GitRunner: cc.GitRunner,
-		Template: *cc.Template, SystemRule: cc.Resolver, FileFilter: cc.FileFilter,
-	})
+	// The CLI disables the optional plan unless --plan was requested.
+	cc.Template.PlanTask = nil
+	cc.Template.ApplyLanguage(configuredLanguage(nil))
+	sealed, err := agent.ResolveIdentity(t.Context(), reviewInputArgs(cc, reviewOptions{}, setup))
 	if err != nil {
 		t.Fatal(err)
 	}

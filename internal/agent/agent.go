@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"path"
 	"runtime/debug"
 	"slices"
 	"sort"
@@ -54,6 +55,7 @@ func NewCommentWorkerPool(workerCount int) *CommentWorkerPool {
 
 // Args holds all dependencies and configuration needed to run a review session.
 type Args struct {
+	ScopedGroups    bool
 	AnalysisEnabled bool
 	// RepoDir is the root of the git repository.
 	RepoDir string
@@ -184,16 +186,17 @@ type RuntimeConfig struct {
 
 // Agent coordinates diff-based review groups and delegates tool use to llmloop.Runner.
 type Agent struct {
-	args            Args
-	diffs           []model.Diff // parsed diffs
-	totalInsertions int64
-	totalDeletions  int64
-	currentDate     string
-	session         *session.SessionHistory
-	subtaskFailed   int64 // count of failed subtasks, accessed atomically
-	runner          *reviewtask.Runner
-	resumeInfo      *ResumeInfo
-	budgetExceeded  atomic.Bool // set when a token/tool-call budget gate stopped dispatch
+	args               Args
+	diffs              []model.Diff // parsed diffs
+	providerExclusions []fileDecision
+	totalInsertions    int64
+	totalDeletions     int64
+	currentDate        string
+	session            *session.SessionHistory
+	subtaskFailed      int64 // count of failed subtasks, accessed atomically
+	runner             *reviewtask.Runner
+	resumeInfo         *ResumeInfo
+	budgetExceeded     atomic.Bool // set when a token/tool-call budget gate stopped dispatch
 
 	fileGroups []FileGroup // semantic grouping result, stored for JSON output
 
@@ -242,6 +245,7 @@ func New(args Args) *Agent {
 	// model.Diff records lazily (a.diffs is only populated by loadDiffs,
 	// after New returns).
 	a.runner = reviewtask.NewRunner(reviewtask.Deps{
+		ScopedGroups:      args.ScopedGroups,
 		LLMClient:         args.LLMClient,
 		Model:             args.Model,
 		Template:          args.Template,
@@ -343,7 +347,7 @@ func (a *Agent) Run(ctx context.Context) ([]model.LlmComment, error) {
 	a.logExclusions(decisions)
 	// Register before the early return so skipped runs also explain exclusions.
 	// A missing exclusion record must not fail the selected review.
-	if err := a.registerExclusions(decisions); err != nil {
+	if err := a.registerExclusions(append(decisions, a.providerExclusions...)); err != nil {
 		a.recordWarning("manifest_error", "", err.Error())
 	}
 	a.diffs = kept
@@ -612,22 +616,37 @@ func (a *Agent) newDiffProvider() *diff.Provider {
 // loadDiffs populates the diff-related fields used by normal review runs.
 func (a *Agent) loadDiffs(ctx context.Context) error {
 	provider := a.newDiffProvider()
+	var set diff.DiffSet
 
 	if snapshot := a.args.WorkspaceSnapshot; snapshot != nil {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		a.diffs = snapshot.Diffs()
+		set = snapshot.PreviewDiffs()
 		a.inputResolution = snapshot.Base
 	} else if a.manifestMode() == session.InputModeWorkspace {
 		return errors.New("workspace review requires a captured snapshot")
 	} else {
-		parsed, err := provider.GetDiff(ctx)
+		var err error
+		set, err = provider.GetDiffSet(ctx)
 		if err != nil {
 			return fmt.Errorf("get diffs: %w", err)
 		}
-		a.diffs = parsed
+
 		a.inputResolution = provider.ResolveInput(ctx)
+	}
+
+	a.diffs = set.Included
+	// Exclusions are reporting metadata only. Keep their bodies out of
+	// source tools, grouping and the resumable input fingerprint.
+	a.providerExclusions = nil
+	if len(set.Excluded) > 0 && a.session != nil {
+		set.ForEachInOrder(func(d model.Diff, reason model.ExcludeReason) {
+			if reason != model.ExcludeNone {
+				paths := model.Diff{OldPath: strings.Clone(d.OldPath), NewPath: strings.Clone(d.NewPath)}
+				a.providerExclusions = append(a.providerExclusions, fileDecision{Diff: paths, Reason: reason})
+			}
+		})
 	}
 
 	// Freeze this run's real commit endpoints and repository identity while the
@@ -1127,6 +1146,23 @@ func (a *Agent) ruleConfigSHA256() string {
 			fields = append(fields, "exclude", exc)
 		}
 	}
+	// Older runs could mark a file complete solely because it had a comment.
+	if a.args.ScopedGroups {
+		tpl := a.args.Template
+		filter := tpl.ReviewFilterTask
+		if a.args.SkipFilter || filter != nil && len(filter.Messages) == 0 {
+			filter = nil
+		}
+		// Hash the effective review instructions, independent of execution
+		// settings such as concurrency or the model's context capacity.
+		fields = append(fields, "completion_policy", "per_path_assessments_v4",
+			"rounds", strconv.Itoa(tpl.ReviewRounds()))
+		for _, task := range []*template.LlmConversation{&tpl.MainTask, tpl.PlanTask, filter} {
+			// Conversation fields contain only strings and slices of strings or messages.
+			encoded, _ := json.Marshal(task)
+			fields = append(fields, string(encoded))
+		}
+	}
 	if a.args.LocalEvidence != nil {
 		fields = append(fields, "local_evidence", a.args.LocalEvidence.Digest())
 	}
@@ -1566,7 +1602,10 @@ func (a *Agent) executeGroupSubtask(ctx context.Context, g FileGroup) (bool, *su
 	mode := a.reviewMode()
 	sealed := a.args.SealedInput
 	pinned := sealed != nil && sealed.ResolvedHead != "" && (mode == session.ReviewModeRange || mode == session.ReviewModeCommit)
-	if pinned && (maxRounds > 1 || (!a.args.SkipFilter && a.args.Template.ReviewFilterTask != nil)) {
+	parent := a.args.Resume
+	retry := pinned && a.runner.RequiresAssessments() && parent != nil && parent.Manifest != nil &&
+		parent.Manifest.Input.ResolvedHead == sealed.ResolvedHead && parent.Manifest.Input.ResolvedBase == sealed.ResolvedBase
+	if pinned && (retry || maxRounds > 1 || (!a.args.SkipFilter && a.args.Template.ReviewFilterTask != nil)) {
 		reads = reviewtask.NewReadSnapshot(localEvidencePromptBytes)
 	}
 
@@ -1619,8 +1658,17 @@ func (a *Agent) executeGroupSubtask(ctx context.Context, g FileGroup) (bool, *su
 		if round == 1 && a.args.LocalEvidence != nil && len(messages) == len(a.args.Template.MainTask.Messages) {
 			a.recordWarning("local_evidence_omitted", groupKey, "analyzer context could not fit; preserving the complete selected diff")
 		}
-		if round > 1 && reads != nil {
-			messages = a.appendGroupReads(messages, reads, groupKey)
+		if round == 1 && retry {
+			for _, d := range g.Diffs {
+				path := effectivePath(d)
+				old, current := parent.RetryRanges(path, reviewItemFingerprint(mode, d))
+				if old.End != 0 || current.End != 0 {
+					a.runner.RefreshFileReads(ctx, reads, path, old, current)
+				}
+			}
+		}
+		if (round > 1 || retry) && reads != nil {
+			messages = a.appendGroupReads(messages, reads.RoundContext, groupKey)
 			tokens = llmloop.CountMessagesTokens(messages)
 		}
 		if enriched := a.appendSelectedContext(messages, g.Diffs); len(enriched) > len(messages) {
@@ -1675,7 +1723,7 @@ func (a *Agent) executeGroupSubtask(ctx context.Context, g FileGroup) (bool, *su
 				recheck = true
 			}
 		}
-		a.filterGroupRound(ctx, g, from, baseline, rule, reads, recheck)
+		canContinue := a.filterGroupRound(ctx, g, from, baseline, rule, reads, recheck)
 		confirmed = nil
 		added := false
 		for _, d := range g.Diffs {
@@ -1704,6 +1752,17 @@ func (a *Agent) executeGroupSubtask(ctx context.Context, g FileGroup) (bool, *su
 			break
 		}
 		completed = true
+
+		// Retain unvalidated comments with their warning, but never feed them
+		// into another round as previously confirmed findings.
+		if !canContinue {
+			// A done checkpoint would restore the comments without the warning.
+			if a.runner.RequiresAssessments() {
+				const reason = "review filter unavailable; candidates retained without validation"
+				return false, &subtaskStop{class: session.FailureUnknown, reason: reason, checkpoint: reason}, nil
+			}
+			break
+		}
 
 		if !added {
 			fmt.Fprintf(stdout.Writer(), "[ocr] Round %d/%d added no new findings for group %q; stopping early\n", round, maxRounds, groupKey)
@@ -1794,29 +1853,50 @@ func formatDiffEntry(d model.Diff) string {
 	return fmt.Sprintf("%s   %s (+%d/-%d)", status, effectivePath(d), d.Insertions, d.Deletions)
 }
 
-// buildChangeFilesExceptGroup returns a formatted list of changed files excluding all group members.
+// The inventory is navigation, never coverage. On large PRs repeating it
+// in every request can crowd out even a single selected diff. Keep complete
+// sibling entries on overflow and disclose the exact number left out.
 func (a *Agent) buildChangeFilesExceptGroup(groupDiffs []model.Diff) string {
-	exclude := make(map[string]bool, len(groupDiffs))
+	exclude := make(map[string]bool, 2*len(groupDiffs))
+	dirs := make(map[string]bool, len(groupDiffs))
 	for _, d := range groupDiffs {
-		exclude[d.NewPath] = true
-		exclude[d.OldPath] = true
+		exclude[d.NewPath], exclude[d.OldPath] = true, true
+		dirs[path.Dir(effectivePath(d))] = true
 	}
-	var sb strings.Builder
-	for _, d := range a.diffs {
+	delete(exclude, "/dev/null")
+	delete(exclude, "")
+	var all, siblings strings.Builder
+	const notice = "%d other paths omitted from this list. Use source tools for related paths."
+	reserve := len(fmt.Sprintf(notice, len(a.diffs))) + 1
+	total, kept := 0, 0
+	overflow := false
+	for i := range a.diffs {
+		d := &a.diffs[i]
 		if d.IsBinary || exclude[d.NewPath] || exclude[d.OldPath] {
 			continue
 		}
-		// Separator before the entry, conditional on something already being
-		// written, rather than after it conditional on the a.diffs index: the loop
-		// skips binaries and group members, so an index-based test emits a trailing
-		// newline whenever the final diff is one of the skipped ones. Excluding a
-		// whole group makes that the common case rather than the rare one.
-		if sb.Len() > 0 {
-			sb.WriteString("\n")
+		total++
+		sibling := dirs[path.Dir(effectivePath(*d))]
+		if overflow && !sibling {
+			continue
 		}
-		sb.WriteString(formatDiffEntry(d))
+		line := formatDiffEntry(*d) + "\n"
+		if !overflow {
+			overflow = all.Len()+len(line) > localEvidencePromptBytes
+			if !overflow {
+				all.WriteString(line)
+			}
+		}
+		if sibling && siblings.Len()+len(line)+reserve <= localEvidencePromptBytes {
+			siblings.WriteString(line)
+			kept++
+		}
 	}
-	return sb.String()
+	if !overflow {
+		return strings.TrimSuffix(all.String(), "\n")
+	}
+	fmt.Fprintf(&siblings, notice, total-kept)
+	return siblings.String()
 }
 
 // resolveGroupSystemRule merges the rules for every file in a group. Files that
@@ -1958,7 +2038,9 @@ func (a *Agent) executeGroupReviewFilter(ctx context.Context, g FileGroup, from 
 	a.filterGroupRound(ctx, g, from, nil, a.resolveGroupSystemRule(g.Diffs), nil, false)
 }
 
-func (a *Agent) filterGroupRound(ctx context.Context, g FileGroup, from, baseline map[string]int, rule string, reads *reviewtask.ReadSnapshot, recheck bool) {
+// filterGroupRound reports whether the configured validation policy permits
+// using retained findings to drive another round. Explicit skips opt out.
+func (a *Agent) filterGroupRound(ctx context.Context, g FileGroup, from, baseline map[string]int, rule string, reads *reviewtask.ReadSnapshot, recheck bool) bool {
 	groupKey := fileGroupKey(g.Diffs)
 	ctx, span := telemetry.StartSpan(ctx, "review_filter.execute")
 	defer span.End()
@@ -1966,13 +2048,13 @@ func (a *Agent) filterGroupRound(ctx context.Context, g FileGroup, from, baselin
 
 	ft := a.args.Template.ReviewFilterTask
 	if ft == nil || len(ft.Messages) == 0 {
-		return
+		return true
 	}
 
 	if a.args.SkipFilter {
 		telemetry.SetAttr(span, "skipped", true)
 		fmt.Fprintf(stdout.Writer(), "[ocr] Review filter skipped for group %q (--no-filter)\n", groupKey)
-		return
+		return true
 	}
 
 	// Collect candidate comments with their true per-path indices.
@@ -1994,7 +2076,7 @@ func (a *Agent) filterGroupRound(ctx context.Context, g FileGroup, from, baselin
 		}
 	}
 	if len(candidates) == 0 || (!hasNew && !recheck) {
-		return
+		return true
 	}
 	telemetry.SetAttr(span, "comments.before", len(candidates))
 
@@ -2015,7 +2097,7 @@ func (a *Agent) filterGroupRound(ctx context.Context, g FileGroup, from, baselin
 	limit := llmloop.PromptTokenLimit(a.args.Template.MaxTokens)
 	if limit > 0 && countMessagesTokens(messages) > limit {
 		a.recordWarning("review_filter_unavailable", groupKey, "filter input exceeds prompt budget; candidates retained without validation")
-		return
+		return false
 	}
 	if rule != "" {
 		msg := llm.NewTextMessage("user", "Applicable project rules\n"+rule)
@@ -2030,7 +2112,15 @@ func (a *Agent) filterGroupRound(ctx context.Context, g FileGroup, from, baselin
 	if a.args.LocalEvidence != nil && len(messages) == before {
 		a.recordWarning("local_evidence_omitted", groupKey, "filter analyzer context exceeded the prompt budget")
 	}
-	messages = a.appendGroupReads(messages, reads, groupKey)
+	messages = a.appendGroupReads(messages, reads.Context, groupKey)
+
+	// Keep the decision request after untrusted read history. The filter has
+	// no source tools, even when an earlier observation describes a read.
+	if last := len(ft.Messages) - 1; last < len(messages)-1 && messages[last].Role == "user" {
+		decision := messages[last]
+		copy(messages[last:], messages[last+1:])
+		messages[len(messages)-1] = decision
+	}
 
 	fs := a.session.GetOrCreateFileSession(groupKey)
 	rec := fs.AppendTaskRecord(session.ReviewFilterTask, messages)
@@ -2055,7 +2145,7 @@ func (a *Agent) filterGroupRound(ctx context.Context, g FileGroup, from, baselin
 		fmt.Fprintf(stdout.Writer(), "[ocr] Review filter failed for group %q: %v\n", groupKey, err)
 		span.SetStatus(codes.Error, err.Error())
 		span.RecordError(err)
-		return
+		return false
 	}
 	var totalTokens int64
 	if resp.Usage != nil {
@@ -2066,12 +2156,10 @@ func (a *Agent) filterGroupRound(ctx context.Context, g FileGroup, from, baselin
 	rec.SetResponse(resp, duration)
 	a.runner.RecordUsage(resp.Usage)
 
-	indices := parseFilterToolCalls(resp.ToolCalls(), len(candidates))
-	if indices == nil {
-		indices = parseFilterResponse(resp.Content(), len(candidates))
-	}
+	indices := parseFilterDecision(resp.ToolCalls(), resp.Content(), len(candidates), a.runner.RequiresAssessments())
 	if indices == nil {
 		a.recordWarning("review_filter_unavailable", groupKey, "filter returned no recognized decision; candidates retained without validation")
+		return false
 	}
 	telemetry.SetAttr(span, "comments.filtered", len(indices))
 	if len(indices) == 0 {
@@ -2079,7 +2167,7 @@ func (a *Agent) filterGroupRound(ctx context.Context, g FileGroup, from, baselin
 			attribute.String("group.label", groupKey),
 			attribute.Int("total_comments", len(candidates)),
 			attribute.Int("removed", 0))
-		return
+		return true
 	}
 
 	// Map candidate indices to per-path removals using the true pathIdx.
@@ -2109,6 +2197,7 @@ func (a *Agent) filterGroupRound(ctx context.Context, g FileGroup, from, baselin
 		attribute.Int("total_comments", len(candidates)),
 		attribute.Int("removed", totalRemoved))
 	fmt.Fprintf(stdout.Writer(), "[ocr] Review filter removed %d comment(s) for group %q\n", totalRemoved, groupKey)
+	return true
 }
 
 // buildGroupFilterCommentsJSON serializes comments with path info for group-level filtering.
@@ -2132,60 +2221,88 @@ func buildGroupFilterCommentsJSON(comments []model.LlmComment) string {
 	return string(data)
 }
 
-// parseFilterToolCalls extracts comment indices from the filter tool call response.
-// Returns nil if no matching tool call is found, allowing fallback to text-based parsing.
-// Returns an empty map (non-nil) for approve_all_comments or an empty comment_ids list.
-func parseFilterToolCalls(calls []llm.ToolCall, total int) map[int]struct{} {
+// A scoped decision is atomic. Ignoring a bad ID could approve the wrong
+// finding or turn an invalid response into permission for another pass.
+// Older callers still accept partial removal lists and text fallback.
+func parseFilterDecision(calls []llm.ToolCall, text string, total int, scoped bool) map[int]struct{} {
+	if scoped && len(calls) > 1 {
+		return nil
+	}
 	var indices map[int]struct{}
 	for _, call := range calls {
+		var ids []string
 		switch call.Function.Name {
 		case "approve_all_comments":
-			if indices == nil {
-				indices = make(map[int]struct{})
+			if scoped {
+				var args map[string]json.RawMessage
+				if json.Unmarshal([]byte(call.Function.Arguments), &args) != nil || args == nil {
+					return nil
+				}
+				for name := range args {
+					if name != "analysis" {
+						return nil
+					}
+				}
 			}
 		case "report_incorrect_comments":
 			var args struct {
-				CommentIDs []string `json:"comment_ids"`
+				CommentIDs []string        `json:"comment_ids"`
+				Analysis   json.RawMessage `json:"analysis"`
 			}
-			if err := json.Unmarshal([]byte(call.Function.Arguments), &args); err != nil {
-				fmt.Fprintf(stdout.Writer(), "[ocr] Review filter: failed to parse tool call arguments: %v\n", err)
+			if json.Unmarshal([]byte(call.Function.Arguments), &args) != nil {
+				if scoped {
+					return nil
+				}
 				continue
 			}
-			if indices == nil {
-				indices = make(map[int]struct{})
-			}
-			for _, id := range args.CommentIDs {
-				var idx int
-				if _, err := fmt.Sscanf(id, "c-%d", &idx); err == nil && idx >= 0 && idx < total {
-					indices[idx] = struct{}{}
+			if scoped {
+				var reasons []string
+				if len(args.CommentIDs) == 0 || json.Unmarshal(args.Analysis, &reasons) != nil || len(reasons) == 0 || slices.ContainsFunc(reasons, func(s string) bool { return strings.TrimSpace(s) == "" }) {
+					return nil
 				}
 			}
+			ids = args.CommentIDs
+		default:
+			if scoped {
+				return nil
+			}
+			continue
 		}
+		if indices == nil {
+			indices = make(map[int]struct{})
+		}
+		if !addFilterIDs(indices, ids, total, scoped) {
+			return nil
+		}
+	}
+	if indices != nil {
+		return indices
+	}
+	var ids []string
+	if json.Unmarshal([]byte(llmloop.StripMarkdownFences(text)), &ids) != nil || ids == nil {
+		return nil
+	}
+	indices = make(map[int]struct{})
+	if !addFilterIDs(indices, ids, total, scoped) {
+		return nil
 	}
 	return indices
 }
 
-// parseFilterResponse extracts comment indices from the LLM filter response.
-// Returns a set of 0-based indices. Invalid IDs or out-of-range indices are ignored.
-func parseFilterResponse(raw string, total int) map[int]struct{} {
-	raw = llmloop.StripMarkdownFences(raw)
-	var ids []string
-	if err := json.Unmarshal([]byte(raw), &ids); err != nil {
-		preview := raw
-		if len(preview) > 200 {
-			preview = preview[:200] + "..."
-		}
-		fmt.Fprintf(stdout.Writer(), "[ocr] Review filter: failed to parse LLM response: %v, raw: %s\n", err, preview)
-		return nil
-	}
-	indices := make(map[int]struct{})
+func addFilterIDs(indices map[int]struct{}, ids []string, total int, scoped bool) bool {
 	for _, id := range ids {
 		var idx int
-		if _, err := fmt.Sscanf(id, "c-%d", &idx); err == nil && idx >= 0 && idx < total {
-			indices[idx] = struct{}{}
+		_, err := fmt.Sscanf(id, "c-%d", &idx)
+		_, duplicate := indices[idx]
+		if err != nil || idx < 0 || idx >= total || id != "c-"+strconv.Itoa(idx) || duplicate {
+			if scoped {
+				return false
+			}
+			continue
 		}
+		indices[idx] = struct{}{}
 	}
-	return indices
+	return true
 }
 
 // logExclusions reports the files the selection dropped: the static gates

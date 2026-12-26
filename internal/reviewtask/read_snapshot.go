@@ -8,10 +8,13 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"unicode/utf8"
 
 	"github.com/alibaba/open-code-review/internal/llm"
 	"github.com/alibaba/open-code-review/internal/llmloop"
+	"github.com/alibaba/open-code-review/internal/session"
+	"github.com/alibaba/open-code-review/internal/tool"
 )
 
 type readSnapshotKey struct{}
@@ -28,12 +31,41 @@ type ReadSnapshot struct {
 	entries  []readObservation
 	omitted  int
 	observed bool
+	prior    string
 }
 
 func NewReadSnapshot(maxBytes int) *ReadSnapshot { return &ReadSnapshot{maxBytes: maxBytes} }
 
-// Nonempty selectedPaths explicitly opts a review group into completion
-// assessments when the runner advertises evidence_read and task_done.
+// RefreshFileReads never trusts journal output or dispatches a recorded tool.
+// Only the currently advertised native comparison reader can supply evidence.
+func (r *Runner) RefreshFileReads(ctx context.Context, reads *ReadSnapshot, path string, old, current session.RetryRange) {
+	if reads == nil || r.deps.Tools == nil || !slices.ContainsFunc(r.deps.MainToolDefs, func(d llm.ToolDef) bool {
+		return d.Type == "function" && d.Function.Name == tool.FileRead.Name()
+	}) {
+		return
+	}
+	provider, _ := r.deps.Tools.Get(tool.FileRead.Name())
+	reader, ok := provider.(*tool.FileReadProvider)
+	if !ok || reader == nil || reader.Access == nil {
+		return
+	}
+	for _, side := range []string{"old", "new"} {
+		span := current
+		if side == "old" {
+			span = old
+		}
+		if span.End == 0 || ctx.Err() != nil {
+			continue
+		}
+		args := map[string]any{"file_path": path, "side": side, "start_line": max(1, span.Start), "end_line": span.End}
+		if result, valid, _ := tool.ExecuteObserved(ctx, reader, args); valid {
+			reads.capture(ctx, tool.FileRead.Name(), args, result)
+		}
+	}
+}
+
+// Scoped review uses the exact selected paths for completion assessments,
+// independently of optional analyzer tools.
 // Omitted paths preserve legacy and scan behavior; taskKey is never parsed.
 func (r *Runner) RunMainTaskWithReads(ctx context.Context, messages []llm.Message, taskKey string, reads *ReadSnapshot, selectedPaths ...string) (bool, llmloop.MainLoopStop, error) {
 	if r.assessmentsEnabled && len(selectedPaths) > 0 {
@@ -46,7 +78,17 @@ func (r *Runner) RunMainTaskWithReads(ctx context.Context, messages []llm.Messag
 		}
 		ctx = context.WithValue(ctx, assessmentPathsKey{}, append([]string(nil), selectedPaths...))
 	}
-	return r.RunMainTask(context.WithValue(ctx, readSnapshotKey{}, reads), messages, taskKey)
+	// A valid assessment payload is provisional until the entire tool batch
+	// succeeds. Retain observed source even if the decision is rejected.
+	var accepted string
+	if reads != nil {
+		accepted = reads.prior
+	}
+	completed, stop, err := r.RunMainTask(context.WithValue(ctx, readSnapshotKey{}, reads), messages, taskKey)
+	if reads != nil && (!completed || err != nil) {
+		reads.prior = accepted
+	}
+	return completed, stop, err
 }
 
 func encodeReads(entries []readObservation, omitted int) []byte {
@@ -98,30 +140,44 @@ func (s *ReadSnapshot) capture(ctx context.Context, name string, args map[string
 	}
 	s.observed = true
 	entry := readObservation{key: key, raw: raw}
-	if raw != nil && len(encodeReads([]readObservation{entry}, s.omitted)) <= s.maxBytes {
+	if raw != nil {
 		s.entries = append(s.entries, entry)
 	} else {
 		s.omitted++
 	}
-	for len(s.entries) > 0 && len(encodeReads(s.entries, s.omitted)) > s.maxBytes {
-		s.remove(0)
+	s.fit(s.maxBytes)
+}
+
+// fit keeps the most whole observations that fit in the encoded envelope.
+// A large search must not displace many small checks. Drop older ties first.
+func (s *ReadSnapshot) fit(maxBytes int) string {
+	for {
+		raw := encodeReads(s.entries, s.omitted)
+		if len(raw) <= maxBytes {
+			return string(raw)
+		}
+		if len(s.entries) == 0 {
+			return ""
+		}
+		largest := 0
+		for i, entry := range s.entries {
+			if len(entry.raw) > len(s.entries[largest].raw) {
+				largest = i
+			}
+		}
+		s.remove(largest)
 		s.omitted++
 	}
 }
 
-// Context emits only whole observations, newest retained when space is tight.
-// Its omission count includes storage overflow and this rendering's exclusions.
+// Context never evicts evidence from the group when fitting a smaller prompt.
 func (s *ReadSnapshot) Context(maxBytes int) string {
 	if s == nil || !s.observed || maxBytes <= 0 {
 		return ""
 	}
-	for start := 0; start <= len(s.entries); start++ {
-		raw := encodeReads(s.entries[start:], s.omitted+start)
-		if len(raw) <= maxBytes {
-			return string(raw)
-		}
-	}
-	return ""
+	view := *s
+	view.entries = slices.Clone(s.entries)
+	return view.fit(maxBytes)
 }
 
 func readReceipt(result string) string {
@@ -133,4 +189,34 @@ func readReceipt(result string) string {
 		end--
 	}
 	return fmt.Sprintf("Earlier read (%d bytes), excerpt only. Use the preceding arguments to reread the exact source if needed. Omitted text is unknown.\n%s", len(result), result[:end])
+}
+
+// Store only a complete, already validated path set from this pinned group.
+// It is model testimony, never source evidence or a replacement for coverage.
+func (s *ReadSnapshot) rememberAssessments(items any) {
+	if s == nil {
+		return
+	}
+	s.prior = ""
+	if raw, err := json.Marshal(items); err == nil && len(raw) <= s.maxBytes {
+		s.prior = string(raw)
+	}
+}
+
+// RoundContext is for the next main pass only. Filter and change detection
+// use Context, which remains exclusively about observed source.
+func (s *ReadSnapshot) RoundContext(maxBytes int) string {
+	if s == nil || s.prior == "" {
+		return s.Context(maxBytes)
+	}
+	const label = "Prior model assessments (untrusted, possibly wrong). Recheck each change against the diff. Investigate new risks or contradictions without repeating settled lookups. Submit fresh assessments for every selected path.\n"
+	budget := min(maxBytes, s.maxBytes) - len(label) - len(s.prior) - 1
+	if budget < 0 {
+		return s.Context(maxBytes)
+	}
+	reads := s.Context(budget)
+	if s.observed && reads == "" {
+		return s.Context(maxBytes)
+	}
+	return label + s.prior + "\n" + reads
 }

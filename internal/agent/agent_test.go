@@ -120,7 +120,7 @@ func codeCommentResponse(path string) *llm.ChatResponse {
 // TestBuildGroupFilterCommentsJSON covers the group-level serialization: the
 // filter sees one flat, globally indexed list spanning every file in the group,
 // so each entry must carry its own path — that is what lets the model tell which
-// diff a candidate comment belongs to, and what parseFilterToolCalls' c-N indices
+// diff a candidate comment belongs to, and what parseFilterDecision's c-N indices
 // are resolved against.
 func TestBuildGroupFilterCommentsJSON(t *testing.T) {
 	tests := []struct {
@@ -240,7 +240,7 @@ func TestParseFilterResponse(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := parseFilterResponse(tt.raw, tt.total)
+			got := parseFilterDecision(nil, tt.raw, tt.total, false)
 			if tt.wantSet == nil {
 				if got != nil {
 					t.Errorf("expected nil, got %v", got)
@@ -330,7 +330,7 @@ func TestParseFilterToolCalls(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := parseFilterToolCalls(tt.calls, tt.total)
+			got := parseFilterDecision(tt.calls, "", tt.total, false)
 			if tt.wantSet == nil {
 				if got != nil {
 					t.Errorf("expected nil, got %v", got)
@@ -1339,5 +1339,43 @@ func TestAgent_TokenAccumulation(t *testing.T) {
 	}
 	if a.TotalOutputTokens() != 5 {
 		t.Errorf("TotalOutputTokens = %d, want 5", a.TotalOutputTokens())
+	}
+}
+
+func TestScopedFilterDecision(t *testing.T) {
+	const reject = "report_incorrect_comments"
+	const approve = "approve_all_comments"
+	for _, tc := range []struct {
+		name, tool, args, text string
+		want                   int
+	}{
+		{"explicit approval", approve, "{}", "", 0},
+		{"approval with explanation", approve, `{"analysis":["both supported"]}`, "", 0},
+		{"invalid approval", approve, "null", "[]", -1},
+		{"contradictory approval", approve, `{"comment_ids":["c-0"]}`, "", -1},
+		{"wrong decision tool", "file_read", "{}", "[]", -1},
+		{"missing analysis", reject, `{"comment_ids":["c-0"]}`, "", -1},
+		{"empty analysis", reject, `{"analysis":[" "],"comment_ids":["c-0"]}`, "", -1},
+		{"empty removals", reject, `{"analysis":["remove"],"comment_ids":[]}`, "", -1},
+		{"suffix", reject, `{"analysis":["remove"],"comment_ids":["c-0tail"]}`, "", -1},
+		{"duplicate", reject, `{"analysis":["remove"],"comment_ids":["c-0","c-0"]}`, "", -1},
+		{"partial invalid", reject, `{"analysis":["remove"],"comment_ids":["c-1","c-2"]}`, "", -1},
+		{"valid last id", reject, `{"analysis":["remove"],"comment_ids":["c-1"]}`, "", 1},
+		{"invalid JSON", reject, "{", "[]", -1},
+		{"null text", "", "", "null", -1},
+		{"text with invalid id", "", "", `["c-1","c--1"]`, -1},
+		{"text compatibility", "", "", `["c-1"]`, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls []llm.ToolCall
+			if tc.tool != "" {
+				calls = []llm.ToolCall{{Function: llm.FunctionCall{Name: tc.tool, Arguments: tc.args}}}
+			}
+			got := parseFilterDecision(calls, tc.text, 2, true)
+			_, last := got[1]
+			if (tc.want < 0) != (got == nil) || tc.want >= 0 && (len(got) != tc.want || last != (tc.want == 1)) {
+				t.Fatalf("unexpected decision: %#v", got)
+			}
+		})
 	}
 }

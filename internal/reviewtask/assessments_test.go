@@ -15,6 +15,7 @@ import (
 
 func assessmentDeps(client llm.LLMClient) Deps {
 	deps := newTestDeps(client)
+	deps.ScopedGroups = true
 	deps.MainToolDefs = append(deps.MainToolDefs, llm.ToolDef{Type: "function", Function: llm.FunctionDef{Name: "evidence_read"}})
 	return deps
 }
@@ -46,7 +47,7 @@ func TestGroupAssessmentsRetryAndExactCommaPaths(t *testing.T) {
 }
 
 func TestGroupAssessmentsLegacyFailureAndGrace(t *testing.T) {
-	for _, mode := range []string{"legacy", "no-evidence", "no-task-done", "failed", "grace"} {
+	for _, mode := range []string{"legacy", "unscoped", "no-task-done", "failed", "grace"} {
 		t.Run(mode, func(t *testing.T) {
 			response := taskDoneResponse()
 			if mode == "failed" {
@@ -54,7 +55,7 @@ func TestGroupAssessmentsLegacyFailureAndGrace(t *testing.T) {
 			}
 			client := &fakeClient{responses: []*llm.ChatResponse{response}}
 			deps := assessmentDeps(client)
-			if mode == "no-evidence" {
+			if mode == "unscoped" {
 				deps = newTestDeps(client)
 			}
 			if mode == "no-task-done" {
@@ -135,12 +136,15 @@ func TestGroupAssessmentsSchemaCopyAndInvocationIsolation(t *testing.T) {
 
 func TestScopedFinalCommentRequiresSeparateCompletion(t *testing.T) {
 	for _, tc := range []struct {
-		name, done string
-		want       bool
+		name, done   string
+		bundle, want bool
 	}{
-		{"comment only", "", false},
-		{"missing assessment", `{"state":"DONE"}`, false},
-		{"assessed", `{"state":"DONE","assessments":[{"path":"main.go","assessment":"Checked the assignment and submitted the finding."}]}`, true},
+		{"comment only", "", true, false},
+		{"missing assessment", `{"state":"DONE"}`, true, false},
+		{"plain comment only", "", false, false},
+		{"plain missing assessment", `{"state":"DONE"}`, false, false},
+		{"plain assessed", `{"state":"DONE","assessments":[{"path":"main.go","assessment":"Checked the assignment and submitted the finding."}]}`, false, true},
+		{"assessed", `{"state":"DONE","assessments":[{"path":"main.go","assessment":"Checked the assignment and submitted the finding."}]}`, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			response := graceRoundCommentResponse()
@@ -149,6 +153,10 @@ func TestScopedFinalCommentRequiresSeparateCompletion(t *testing.T) {
 			}
 			client := &fakeClient{responses: []*llm.ChatResponse{response}}
 			deps := assessmentDeps(client)
+			if !tc.bundle {
+				deps = newTestDeps(client)
+				deps.ScopedGroups = true
+			}
 			deps.Template.MaxToolRequestTimes = 0
 			deps.MainToolDefs = append(deps.MainToolDefs, llm.ToolDef{Type: "function", Function: llm.FunctionDef{Name: "code_comment"}})
 			deps.Tools.Register(&tool.CodeCommentProvider{Collector: deps.CommentCollector})
@@ -162,6 +170,81 @@ func TestScopedFinalCommentRequiresSeparateCompletion(t *testing.T) {
 			prompt := messages[len(messages)-1].ExtractText()
 			if !strings.Contains(prompt, "task_done in the same response") || !strings.Contains(prompt, "assessments") || !strings.Contains(prompt, "FAILED") {
 				t.Fatal(prompt)
+			}
+		})
+	}
+}
+
+func TestAssessmentMustFollowInvestigation(t *testing.T) {
+	const done = `{"state":"DONE","assessments":[{"path":"main.go","assessment":"Checked the changed assignment."}]}`
+	for _, tc := range []struct {
+		name, other  string
+		first, final bool
+	}{
+		{"read before done", "file_read", true, false},
+		{"read after done", "file_read", false, false},
+		{"unavailable read", "not_available", true, false},
+		{"invalid comment", "code_comment", false, false},
+		{"two completions", "task_done", true, false},
+		{"unavailable in final", "file_read", true, true},
+		{"invalid comment in final", "code_comment", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			response := taskDoneResponseWithArguments(done)
+			calls := response.ToolCalls()
+			other := llm.ToolCall{ID: "other", Type: "function", Function: llm.FunctionCall{Name: tc.other, Arguments: "{}"}}
+			if tc.other == "task_done" {
+				other.Function.Arguments = done
+			}
+			if tc.other == "file_read" {
+				other.Function.Arguments = `{"file_path":"main.go","end_line":2,"review_question":"Does the declaration match?"}`
+			}
+			calls = append(calls, other)
+			if tc.first {
+				calls[0], calls[1] = calls[1], calls[0]
+			}
+			response.Choices[0].Message.ToolCalls = calls
+			client := &fakeClient{responses: []*llm.ChatResponse{response, taskDoneResponseWithArguments(done)}}
+			deps := assessmentDeps(client)
+			deps.MainToolDefs = append(deps.MainToolDefs, llm.ToolDef{Type: "function", Function: llm.FunctionDef{Name: "code_comment"}})
+			deps.Tools.Register(&tool.CodeCommentProvider{Collector: deps.CommentCollector})
+			if tc.final {
+				deps.Template.MaxToolRequestTimes = 0
+			}
+			runner := NewRunner(deps)
+			reads := NewReadSnapshot(4096)
+			reads.rememberAssessments([]string{"previous accepted assessment"})
+			previous := reads.prior
+			completed, stop, err := runner.RunMainTaskWithReads(t.Context(), nil, "main.go", reads, "main.go")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.final {
+				if reads.prior != previous {
+					t.Error("rejected final batch overwrote accepted assessments")
+				}
+				if completed || stop != llmloop.StopMaxRounds || len(client.requests) != 1 {
+					t.Fatalf("final completion=%v stop=%v requests=%d", completed, stop, len(client.requests))
+				}
+				return
+			}
+			if !strings.Contains(reads.prior, "Checked the changed assignment.") {
+				t.Error("corrected completion was not retained")
+			}
+			if !completed || stop != llmloop.StopNone || len(client.requests) != 2 {
+				t.Fatalf("completion=%v stop=%v requests=%d", completed, stop, len(client.requests))
+			}
+			seen := map[string]string{}
+			for _, m := range client.requests[1].Messages {
+				if m.Role == "tool" {
+					seen[m.ToolCallID] = m.ExtractText()
+				}
+			}
+			if len(seen) != 2 || seen["other"] == "" || !strings.Contains(seen["call_1"], "task_done") || strings.Contains(seen["call_1"], "successfully") {
+				t.Fatalf("lost tool results: %v", seen)
+			}
+			if tc.other == "file_read" && !strings.Contains(seen["other"], "package main") {
+				t.Fatal("read evidence did not reach the reviewer")
 			}
 		})
 	}
