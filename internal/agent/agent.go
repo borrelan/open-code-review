@@ -2276,6 +2276,53 @@ func validFilterExplanation(raw json.RawMessage) bool {
 	return len(reasons) > 0 && !slices.ContainsFunc(reasons, func(s string) bool { return strings.TrimSpace(s) == "" })
 }
 
+// A provider may serialize the array parameter once. Normalize the
+// representation before validating the decision. Decode keys in order so
+// a second comment_ids cannot silently replace a conflicting first list.
+func scopedFilterArguments(raw string) (ids []string, explained, valid bool) {
+	if !json.Valid([]byte(raw)) {
+		return nil, false, false
+	}
+	dec := json.NewDecoder(strings.NewReader(raw))
+	if tok, _ := dec.Token(); tok != json.Delim('{') {
+		return nil, false, false
+	}
+	seen := map[string]bool{}
+	for dec.More() {
+		key, err := dec.Token()
+		name, ok := key.(string)
+		if err != nil || !ok || seen[name] {
+			return nil, false, false
+		}
+		seen[name] = true
+		var value json.RawMessage
+		if dec.Decode(&value) != nil {
+			return nil, false, false
+		}
+		switch name {
+		case "analysis", "reason":
+			if !validFilterExplanation(value) {
+				return nil, false, false
+			}
+			explained = true
+		case "comment_ids":
+			if value[0] == '"' {
+				var encoded string
+				if json.Unmarshal(value, &encoded) != nil {
+					return nil, false, false
+				}
+				value = []byte(encoded)
+			}
+			if json.Unmarshal(value, &ids) != nil || ids == nil {
+				return nil, false, false
+			}
+		default:
+			return nil, false, false
+		}
+	}
+	return ids, explained, true
+}
+
 // A scoped decision is atomic. Ignoring a bad ID could approve the wrong
 // finding or turn an invalid response into permission for another pass.
 // Older callers still accept partial removal lists and text fallback.
@@ -2286,44 +2333,41 @@ func parseFilterDecision(calls []llm.ToolCall, text string, total int, scoped bo
 	var indices map[int]struct{}
 	for _, call := range calls {
 		var ids []string
-		switch call.Function.Name {
-		case "approve_all_comments":
-			if scoped {
-				var args map[string]json.RawMessage
-				if json.Unmarshal([]byte(call.Function.Arguments), &args) != nil || args == nil {
-					return nil, false
-				}
-				for name, raw := range args {
-					if (name != "analysis" && name != "reason") || !validFilterExplanation(raw) {
-						return nil, false
-					}
-				}
-			}
-		case "report_incorrect_comments":
-			var args struct {
-				CommentIDs []string        `json:"comment_ids"`
-				Analysis   json.RawMessage `json:"analysis"`
-			}
-			if json.Unmarshal([]byte(call.Function.Arguments), &args) != nil {
-				if scoped {
-					return nil, false
-				}
-				continue
-			}
-			if scoped {
-				if !validFilterExplanation(args.Analysis) {
-					return nil, false
-				}
-				if len(args.CommentIDs) == 0 {
-					return nil, args.CommentIDs != nil
-				}
-			}
-			ids = args.CommentIDs
-		default:
-			if scoped {
+		if scoped {
+			parsed, explained, valid := scopedFilterArguments(call.Function.Arguments)
+			if !valid {
 				return nil, false
 			}
-			continue
+			switch call.Function.Name {
+			case "approve_all_comments":
+				if len(parsed) != 0 {
+					return nil, false
+				}
+			case "report_incorrect_comments":
+				if !explained || parsed == nil {
+					return nil, false
+				}
+				if len(parsed) == 0 {
+					return nil, true
+				}
+				ids = parsed
+			default:
+				return nil, false
+			}
+		} else {
+			switch call.Function.Name {
+			case "approve_all_comments":
+			case "report_incorrect_comments":
+				var args struct {
+					CommentIDs []string `json:"comment_ids"`
+				}
+				if json.Unmarshal([]byte(call.Function.Arguments), &args) != nil {
+					continue
+				}
+				ids = args.CommentIDs
+			default:
+				continue
+			}
 		}
 		if indices == nil {
 			indices = make(map[int]struct{})
