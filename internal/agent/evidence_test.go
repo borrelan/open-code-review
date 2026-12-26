@@ -414,3 +414,22 @@ func TestLinkEvidenceUnavailable(t *testing.T) {
 		}
 	}
 }
+
+func TestFilterCorrectionFailsClosed(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	for _, args := range []string{`{"analysis":"keep","comment_ids":[]}`, `{"analysis":"keep"}`, `{"analysis":"keep","comment_ids":null}`, `{"analysis":" ","comment_ids":[]}`} {
+		a, g := newHandoffAgent(t, session.ReviewModeRange, &handoffClient{assessed: true}, 1)
+		reply := agentTaskDoneResponse()
+		reply.Choices[0].Message.ToolCalls[0].Function = llm.FunctionCall{Name: "report_incorrect_comments", Arguments: args}
+		capture := &filterRequestCaptureClient{response: reply}
+		a.args.LLMClient = capture
+		a.args.CommentCollector.Add(model.LlmComment{Path: "example.go", Content: "private"})
+		want := 1
+		if args == `{"analysis":"keep","comment_ids":[]}` {
+			want = 2
+		}
+		if a.filterGroupRound(t.Context(), g, nil, nil, "", "", nil, false) || capture.calls != want || len(a.args.CommentCollector.Comments()) != 1 || len(a.Warnings()) != 1 {
+			t.Fatalf("args %s requests %d", args, capture.calls)
+		}
+	}
+}

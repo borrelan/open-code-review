@@ -240,7 +240,7 @@ func TestParseFilterResponse(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := parseFilterDecision(nil, tt.raw, tt.total, false)
+			got, _ := parseFilterDecision(nil, tt.raw, tt.total, false)
 			if tt.wantSet == nil {
 				if got != nil {
 					t.Errorf("expected nil, got %v", got)
@@ -330,7 +330,7 @@ func TestParseFilterToolCalls(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := parseFilterDecision(tt.calls, "", tt.total, false)
+			got, _ := parseFilterDecision(tt.calls, "", tt.total, false)
 			if tt.wantSet == nil {
 				if got != nil {
 					t.Errorf("expected nil, got %v", got)
@@ -1350,6 +1350,10 @@ func TestScopedFilterDecision(t *testing.T) {
 		want                   int
 	}{
 		{"explicit approval", approve, "{}", "", 0},
+		{"approval with reason", approve, `{"reason":"c-0 is supported by the diff."}`, "", 0},
+		{"approval with blank reason", approve, `{"reason":" "}`, "", -1},
+		{"approval with structured reason", approve, `{"reason":{"comment_ids":["c-0"]}}`, "", -1},
+		{"approval with reason and removals", approve, `{"reason":"keep","comment_ids":["c-0"]}`, "", -1},
 		{"approval with explanation", approve, `{"analysis":["both supported"]}`, "", 0},
 		{"invalid approval", approve, "null", "[]", -1},
 		{"contradictory approval", approve, `{"comment_ids":["c-0"]}`, "", -1},
@@ -1376,7 +1380,7 @@ func TestScopedFilterDecision(t *testing.T) {
 			if tc.tool != "" {
 				calls = []llm.ToolCall{{Function: llm.FunctionCall{Name: tc.tool, Arguments: tc.args}}}
 			}
-			got := parseFilterDecision(calls, tc.text, 2, true)
+			got, _ := parseFilterDecision(calls, tc.text, 2, true)
 			_, last := got[1]
 			if (tc.want < 0) != (got == nil) || tc.want >= 0 && (len(got) != tc.want || last != (tc.want == 1)) {
 				t.Fatalf("unexpected decision: %#v", got)

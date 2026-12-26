@@ -34,6 +34,7 @@ func TestRepositoryBaseline(t *testing.T) {
 		{"repaired", bad, good, "", false, 2, 0},
 		{"clean", good, good, "", false, 2, 0},
 		{"rejected", good, bad, "reject", false, 3, 0},
+		{"empty list correction", good, bad, "empty", false, 4, 0},
 		{"combined reasons", good, bad, "combined", false, 3, 0},
 		{"unavailable filter", good, bad, "read", true, 3, 1},
 		{"missing removal ids", good, bad, "missing", true, 3, 1},
@@ -101,6 +102,8 @@ func TestRepositoryBaseline(t *testing.T) {
 						sendWorkspaceToolCalls(t, w, workspaceToolCall("unknown", "report_incorrect_comments", `{"analysis":["c-1 remove"],"comment_ids":["c-1"]}`))
 					case "conflict":
 						sendWorkspaceToolCalls(t, w, approve, reject)
+					case "empty":
+						sendWorkspaceToolCalls(t, w, workspaceToolCall("empty", "report_incorrect_comments", `{"analysis":"unsupported","comment_ids":[]}`))
 					case "combined":
 						sendWorkspaceToolCalls(t, w, workspaceToolCall("reject", "report_incorrect_comments", `{"analysis":"c-0 rejected by fixture","comment_ids":["c-0"]}`))
 					case "reject":
@@ -112,6 +115,13 @@ func TestRepositoryBaseline(t *testing.T) {
 						http.Error(w, "unexpected filter", 400)
 					}
 				case 4:
+					if tc.filter == "empty" {
+						if !strings.Contains(prompt.String(), "empty removal list") || !strings.Contains(prompt.String(), "The inclusive boundary now rejects 10.") || len(req.Tools) != 2 {
+							t.Error("expected filter-only correction")
+						}
+						sendWorkspaceToolCalls(t, w, workspaceToolCall("corrected", "report_incorrect_comments", `{"analysis":["remove"],"comment_ids":["c-0"]}`))
+						return
+					}
 					if tc.invalidFilter {
 						if strings.Contains(prompt.String(), "FORGED_RESULT") || !strings.Contains(prompt.String(), "REVISION: "+base) || !strings.Contains(prompt.String(), "4|const Enabled = true") || !strings.Contains(prompt.String(), `3|func Accept(n int) bool { return n \u003c= 10 }`) || strings.Contains(prompt.String(), "Checked the changed declaration") {
 							t.Error("retry needs fresh pinned old and new evidence without the parent assessment")

@@ -2150,40 +2150,57 @@ func (a *Agent) filterGroupRound(ctx context.Context, g FileGroup, from, baselin
 	}
 
 	fs := a.session.GetOrCreateFileSession(groupKey)
-	rec := fs.AppendTaskRecord(session.ReviewFilterTask, messages)
 	ctx = llm.ContextWithSessionKey(ctx,
 		llm.SessionTaskKey(a.session.SessionID, string(session.ReviewFilterTask), groupKey))
-	startTime := time.Now()
-	reqCtx := llm.WithRequestMeta(ctx, a.newRequestMeta(groupKey, session.ReviewFilterTask, rec.RequestNo))
+	var indices map[int]struct{}
+	for attempt := range 2 {
+		rec := fs.AppendTaskRecord(session.ReviewFilterTask, messages)
+		startTime := time.Now()
+		reqCtx := llm.WithRequestMeta(ctx, a.newRequestMeta(groupKey, session.ReviewFilterTask, rec.RequestNo))
 
-	_, llmSpan := telemetry.StartLLMSpan(ctx, a.args.Model)
-	resp, err := a.args.LLMClient.CompletionsWithCtx(reqCtx, llm.ChatRequest{
-		Model:     a.args.Model,
-		Messages:  messages,
-		Tools:     filterTools,
-		MaxTokens: a.args.Template.CompletionTokenLimit(),
-	})
-	duration := time.Since(startTime)
-	if err != nil {
-		telemetry.RecordLLMResult(llmSpan, duration, 0, err)
+		_, llmSpan := telemetry.StartLLMSpan(ctx, a.args.Model)
+		resp, err := a.args.LLMClient.CompletionsWithCtx(reqCtx, llm.ChatRequest{
+			Model:     a.args.Model,
+			Messages:  messages,
+			Tools:     filterTools,
+			MaxTokens: a.args.Template.CompletionTokenLimit(),
+		})
+		duration := time.Since(startTime)
+		if err != nil {
+			telemetry.RecordLLMResult(llmSpan, duration, 0, err)
+			llmSpan.End()
+			rec.SetError(err, duration)
+			a.recordWarning("review_filter_unavailable", groupKey, "filter request failed; candidates retained without validation")
+			fmt.Fprintf(stdout.Writer(), "[ocr] Review filter failed for group %q: %v\n", groupKey, err)
+			span.SetStatus(codes.Error, err.Error())
+			span.RecordError(err)
+			return false
+		}
+		var totalTokens int64
+		if resp.Usage != nil {
+			totalTokens = resp.Usage.TotalTokens
+		}
+		telemetry.RecordLLMResult(llmSpan, duration, totalTokens, nil)
 		llmSpan.End()
-		rec.SetError(err, duration)
-		a.recordWarning("review_filter_unavailable", groupKey, "filter request failed; candidates retained without validation")
-		fmt.Fprintf(stdout.Writer(), "[ocr] Review filter failed for group %q: %v\n", groupKey, err)
-		span.SetStatus(codes.Error, err.Error())
-		span.RecordError(err)
-		return false
-	}
-	var totalTokens int64
-	if resp.Usage != nil {
-		totalTokens = resp.Usage.TotalTokens
-	}
-	telemetry.RecordLLMResult(llmSpan, duration, totalTokens, nil)
-	llmSpan.End()
-	rec.SetResponse(resp, duration)
-	a.runner.RecordUsage(resp.Usage)
+		rec.SetResponse(resp, duration)
+		a.runner.RecordUsage(resp.Usage)
 
-	indices := parseFilterDecision(resp.ToolCalls(), resp.Content(), len(candidates), a.runner.RequiresAssessments())
+		// An empty removal list is not approval. Ask only the filter for
+		// an explicit decision, retaining the same evidence and candidate IDs.
+		calls := resp.ToolCalls()
+		if attempt > 0 && len(calls) != 1 {
+			break
+		}
+		var emptyList bool
+		indices, emptyList = parseFilterDecision(calls, resp.Content(), len(candidates), a.runner.RequiresAssessments())
+		if !emptyList || attempt > 0 || ctx.Err() != nil || a.args.MaxTokensBudget > 0 && (a.budgetExceeded.Load() || a.runner.TotalTokensUsed() >= a.args.MaxTokensBudget) {
+			break
+		}
+		messages = append(messages, llm.NewTextMessage("user", "The empty removal list was invalid. Decide again using the same evidence. Call approve_all_comments to keep all, or report_incorrect_comments with at least one valid comment ID to remove."))
+		if limit > 0 && countMessagesTokens(messages) > limit {
+			break
+		}
+	}
 	if indices == nil {
 		a.recordWarning("review_filter_unavailable", groupKey, "filter returned no recognized decision; candidates retained without validation")
 		return false
@@ -2248,12 +2265,23 @@ func buildGroupFilterCommentsJSON(comments []model.LlmComment) string {
 	return string(data)
 }
 
+// Explanations may be combined or per finding. Their prose never
+// authorizes a decision or supplies IDs.
+func validFilterExplanation(raw json.RawMessage) bool {
+	var reasons []string
+	if json.Unmarshal(raw, &reasons) != nil {
+		var combined string
+		return json.Unmarshal(raw, &combined) == nil && strings.TrimSpace(combined) != ""
+	}
+	return len(reasons) > 0 && !slices.ContainsFunc(reasons, func(s string) bool { return strings.TrimSpace(s) == "" })
+}
+
 // A scoped decision is atomic. Ignoring a bad ID could approve the wrong
 // finding or turn an invalid response into permission for another pass.
 // Older callers still accept partial removal lists and text fallback.
-func parseFilterDecision(calls []llm.ToolCall, text string, total int, scoped bool) map[int]struct{} {
+func parseFilterDecision(calls []llm.ToolCall, text string, total int, scoped bool) (removed map[int]struct{}, emptyList bool) {
 	if scoped && len(calls) > 1 {
-		return nil
+		return nil, false
 	}
 	var indices map[int]struct{}
 	for _, call := range calls {
@@ -2263,11 +2291,11 @@ func parseFilterDecision(calls []llm.ToolCall, text string, total int, scoped bo
 			if scoped {
 				var args map[string]json.RawMessage
 				if json.Unmarshal([]byte(call.Function.Arguments), &args) != nil || args == nil {
-					return nil
+					return nil, false
 				}
-				for name := range args {
-					if name != "analysis" {
-						return nil
+				for name, raw := range args {
+					if (name != "analysis" && name != "reason") || !validFilterExplanation(raw) {
+						return nil, false
 					}
 				}
 			}
@@ -2278,29 +2306,22 @@ func parseFilterDecision(calls []llm.ToolCall, text string, total int, scoped bo
 			}
 			if json.Unmarshal([]byte(call.Function.Arguments), &args) != nil {
 				if scoped {
-					return nil
+					return nil, false
 				}
 				continue
 			}
 			if scoped {
-				var reasons []string
-				// Some providers combine explanations into one string. Only
-				// the separately validated IDs carry decision authority.
-				if json.Unmarshal(args.Analysis, &reasons) != nil {
-					var combined string
-					if json.Unmarshal(args.Analysis, &combined) != nil {
-						return nil
-					}
-					reasons = []string{combined}
+				if !validFilterExplanation(args.Analysis) {
+					return nil, false
 				}
-				if len(args.CommentIDs) == 0 || len(reasons) == 0 || slices.ContainsFunc(reasons, func(s string) bool { return strings.TrimSpace(s) == "" }) {
-					return nil
+				if len(args.CommentIDs) == 0 {
+					return nil, args.CommentIDs != nil
 				}
 			}
 			ids = args.CommentIDs
 		default:
 			if scoped {
-				return nil
+				return nil, false
 			}
 			continue
 		}
@@ -2308,21 +2329,21 @@ func parseFilterDecision(calls []llm.ToolCall, text string, total int, scoped bo
 			indices = make(map[int]struct{})
 		}
 		if !addFilterIDs(indices, ids, total, scoped) {
-			return nil
+			return nil, false
 		}
 	}
 	if indices != nil {
-		return indices
+		return indices, false
 	}
 	var ids []string
 	if json.Unmarshal([]byte(llmloop.StripMarkdownFences(text)), &ids) != nil || ids == nil {
-		return nil
+		return nil, false
 	}
 	indices = make(map[int]struct{})
 	if !addFilterIDs(indices, ids, total, scoped) {
-		return nil
+		return nil, false
 	}
-	return indices
+	return indices, false
 }
 
 func addFilterIDs(indices map[int]struct{}, ids []string, total int, scoped bool) bool {
