@@ -1802,8 +1802,9 @@ var filterTools = []llm.ToolDef{
 					},
 					"comment_ids": map[string]any{
 						"type":        "array",
-						"description": "IDs concluded removable in analysis, e.g. [\"c-0\", \"c-2\"]. Must not be empty.",
-						"items":       map[string]any{"type": "string"},
+						"description": "Distinct IDs to remove. If there are no removals, call approve_all_comments instead.",
+						"minItems":    1, "uniqueItems": true,
+						"items": map[string]any{"type": "string"},
 					},
 				},
 				"required": []any{"analysis", "comment_ids"},

@@ -256,14 +256,23 @@ func TestPinnedMarkdownLinkEvidence(t *testing.T) {
 	repo := t.TempDir()
 	gitIn(t, repo, "init", "-q")
 	commitFile(t, repo, "guide one.md", "PRIVATE_BODY", "target")
+	gitIn(t, repo, "update-index", "--add", "--cacheinfo", "160000,"+revParse(t, repo, "HEAD")+",external")
+	gitIn(t, repo, "commit", "-qm", "indirect target")
 	const doc = "docs/readme.md"
 	if err := os.Mkdir(filepath.Join(repo, "docs"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	const links = "[missing](gone.md)\n[again](./gone.md#frag) [ok](../guide%20one.md#intro)\n" +
-		"[data](data.json) [external](https://example.invalid/a.md) [secret](../.ssh/key.json) [outside](../../escape.md)\n" +
+		"[indirect](../external/guide.md) [data](data.json) [external](https://example.invalid/a.md) [secret](../.ssh/key.json) [outside](../../escape.md)\n" +
 		"~~~\n[fake](fake.md)\n~~~\n"
-	commitFile(t, repo, doc, links, "document")
+	if err := os.WriteFile(filepath.Join(repo, doc), []byte(links), 0600); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, repo, "add", doc)
+	gitIn(t, repo, "commit", "-qm", "document")
+	if revParse(t, repo, "HEAD:external") != revParse(t, repo, "HEAD~1:external") {
+		t.Fatal("document change must preserve the gitlink")
+	}
 	if err := os.WriteFile(filepath.Join(repo, "docs", "gone.md"), []byte("DIRTY"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -277,7 +286,7 @@ func TestPinnedMarkdownLinkEvidence(t *testing.T) {
 			text.WriteString(m.ExtractText())
 		}
 		prompt := text.String()
-		if strings.Count(prompt, `docs/readme.md:1 | [missing](gone.md)`) != 1 || strings.Count(prompt, `no entry "docs/gone.md"`) != 1 || strings.Count(prompt, `file "guide one.md"`) != 1 || strings.Contains(prompt, "PRIVATE_BODY") || strings.Contains(prompt, "DIRTY") || strings.Contains(prompt, `no entry "docs/fake.md"`) || strings.Contains(prompt, `no entry ".ssh/key.json"`) || strings.Count(prompt, `no entry "docs/data.json"`) != 1 || strings.Contains(prompt, `no entry "../escape.md"`) {
+		if strings.Count(prompt, `unresolved parent "external/guide.md"`) != 1 || strings.Count(prompt, `docs/readme.md:1 | [missing](gone.md)`) != 1 || strings.Count(prompt, `no entry "docs/gone.md"`) != 1 || strings.Count(prompt, `file "guide one.md"`) != 1 || strings.Contains(prompt, "PRIVATE_BODY") || strings.Contains(prompt, "DIRTY") || strings.Contains(prompt, `no entry "docs/fake.md"`) || strings.Contains(prompt, `no entry ".ssh/key.json"`) || strings.Count(prompt, `no entry "docs/data.json"`) != 1 || strings.Contains(prompt, `no entry "../escape.md"`) {
 			t.Error("missing or unsafe pinned link evidence")
 		}
 		done := workspaceToolCall("done", "task_done", fixtureDoneArgs(doc))
@@ -285,6 +294,17 @@ func TestPinnedMarkdownLinkEvidence(t *testing.T) {
 		case 1:
 			sendWorkspaceToolCalls(t, w, workspaceToolCall("report", "code_comment", `{"comments":[{"path":"docs/readme.md","existing_code":"[missing](gone.md)","content":"The local link has no target.","severity":"low","category":"documentation"}]}`), done)
 		case 2:
+			found := false
+			for _, def := range req.Tools {
+				if def.Function.Name == "report_incorrect_comments" {
+					props, _ := def.Function.Parameters["properties"].(map[string]any)
+					ids, _ := props["comment_ids"].(map[string]any)
+					found = ids["minItems"] == float64(1) && ids["uniqueItems"] == true
+				}
+			}
+			if !found {
+				t.Error("removal schema must require distinct nonempty IDs")
+			}
 			sendWorkspaceToolCalls(t, w, workspaceToolCall("approve", "approve_all_comments", `{}`))
 		default:
 			sendWorkspaceToolCalls(t, w, done)

@@ -36,7 +36,7 @@ func (a *Agent) markdownEvidence(ctx context.Context, files []model.Diff) string
 	if !a.args.ScopedGroups || sealed == nil || sealed.ResolvedHead == "" || a.inputResolution.ResolvedHead != sealed.ResolvedHead || a.args.GitRunner == nil {
 		return ""
 	}
-	args := []string{"--literal-pathspecs", "ls-tree", "-z", "--full-tree", "--end-of-options", sealed.ResolvedHead, "--"}
+	args := []string{"--literal-pathspecs", "ls-tree", "-t", "-z", "--full-tree", "--end-of-options", sealed.ResolvedHead, "--"}
 	first := len(args)
 	kinds := map[string]string{}
 	anchors := map[string]string{}
@@ -76,7 +76,7 @@ func (a *Agent) markdownEvidence(ctx context.Context, files []model.Diff) string
 			if path.Ext(target) == "" || strings.HasPrefix(target, "../") || allowedext.IsProtectedSourcePath(target) || diff.ProviderDirPrefix(target) != "" || a.whyExcluded(model.Diff{NewPath: target}) != ExcludeNone || kinds[target] != "" {
 				return ast.WalkContinue, nil
 			}
-			remaining -= len(fmt.Sprintf("non-regular entry %q\n", target))
+			remaining -= len(fmt.Sprintf("unresolved parent %q\n", target))
 			if remaining < 0 {
 				return ast.WalkStop, nil
 			}
@@ -106,15 +106,27 @@ func (a *Agent) markdownEvidence(ctx context.Context, files []model.Diff) string
 	if err != nil {
 		return ""
 	}
+	// Git only emits traversed directories with -t. Without the
+	// immediate parent, a miss can be inside a gitlink or symlink.
+	directories := map[string]bool{".": true}
 	for row := range strings.SplitSeq(strings.TrimSuffix(string(raw), "\x00"), "\x00") {
 		if row == "" {
 			continue
 		}
 		meta, name, ok := strings.Cut(row, "\t")
-		if !ok || kinds[name] == "" {
+		if !ok {
 			return ""
 		}
 		mode, _, _ := strings.Cut(meta, " ")
+		if mode == "040000" {
+			directories[name] = true
+			if kinds[name] == "" {
+				continue
+			}
+		}
+		if kinds[name] == "" {
+			return ""
+		}
 		switch mode {
 		case "100644", "100755":
 			kinds[name] = "file"
@@ -125,6 +137,9 @@ func (a *Agent) markdownEvidence(ctx context.Context, files []model.Diff) string
 	var b strings.Builder
 	b.WriteString(header)
 	for _, target := range args[first:] {
+		if kinds[target] == "no entry" && !directories[path.Dir(target)] {
+			kinds[target] = "unresolved parent"
+		}
 		fmt.Fprintf(&b, "%s %q\n", kinds[target], target)
 	}
 	for _, target := range args[first:] {

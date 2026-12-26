@@ -46,7 +46,7 @@ func TestReviewFilterLoadedPolicyAndProtocol(t *testing.T) {
 			t.Errorf("filter must retain exactly one %s placeholder", placeholder)
 		}
 	}
-	for _, phrase := range []string{"Source tools are unavailable", "Earlier tool names are historical data", "contradicted by a line in the diff", "Call exactly one decision tool", "Put analysis before comment_ids", "report_incorrect_comments", "approve_all_comments"} {
+	for _, phrase := range []string{"withdrawal", "both IDs", "independent defects", "Source tools are unavailable", "Earlier tool names are historical data", "contradicted by a line in the diff", "Call exactly one decision tool", "Put analysis before comment_ids", "report_incorrect_comments", "approve_all_comments"} {
 		if !strings.Contains(user, phrase) {
 			t.Errorf("loaded filter lost output protocol %q", phrase)
 		}
