@@ -152,7 +152,9 @@ func parseVerification(raw string, comments []model.LlmComment, files []model.Di
 		if !ok || decisions[i].Decision != "" {
 			return nil
 		}
-		if _, present := f["question"]; present {
+		// Some providers populate every optional field. Only the exact
+		// empty string on a settled decision means no follow-up.
+		if _, present := f["question"]; present && (decision == "unresolved" || question != "") {
 			question = strings.TrimSpace(question)
 			if decision != "unresolved" || question == "" {
 				return nil

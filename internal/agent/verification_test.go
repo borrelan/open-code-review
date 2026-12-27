@@ -187,6 +187,31 @@ func TestVerificationCallerInAnotherDiff(t *testing.T) {
 	}
 }
 
+func TestVerificationSettledQuestionPlaceholder(t *testing.T) {
+	const open = `{"id":"c-0","decision":"unresolved","reason":"Unknown.","question":"Which caller?","change":"","witness":""}`
+	const settled = `{"id":"c-1","decision":"disproven","reason":"Already guarded.","question":"","change":"","witness":""}`
+	parse := func(row string) []verificationDecision {
+		return parseVerification(`{"decisions":[`+open+","+row+`]}`, make([]model.LlmComment, 2), nil, nil)
+	}
+	rows := parse(settled)
+	if len(rows) != 2 || rows[0].Reason != "Which caller?" || rows[1].Decision != "disproven" || rows[1].Reason != "Already guarded." {
+		t.Fatal(rows)
+	}
+	if got := parse(strings.Replace(settled, "disproven", "verified", 1)); len(got) != 2 || got[1].Decision != "unresolved" {
+		t.Fatal(got)
+	}
+	for _, bad := range []string{
+		strings.Replace(settled, "Already guarded.", "", 1),
+		strings.Replace(settled, `"question":""`, `"question":"Why?"`, 1),
+		strings.Replace(settled, `"question":""`, `"question":null`, 1),
+		strings.Replace(settled, `"question":""`, `"question":"","question":""`, 1),
+	} {
+		if parse(bad) != nil {
+			t.Fatal(bad)
+		}
+	}
+}
+
 func TestVerificationSeparateQuestion(t *testing.T) {
 	const settled = `{"id":"c-0","decision":"disproven","reason":"Fresh instance."}`
 	const open = `{"id":"c-1","decision":"unresolved","reason":"Consumer unavailable.","question":"Who owns this contract?"}`
