@@ -195,3 +195,12 @@ func TestDocumentationEvidenceBoundary(t *testing.T) {
 		t.Error("filter must reject unsupported implementation claims")
 	}
 }
+
+func TestQuickVerificationWithoutDeepFilter(t *testing.T) {
+	var review Template
+	review.ApplyQuickScope()
+	filter := review.ReviewFilterTask
+	if filter == nil || len(filter.Messages) != 2 || !slices.Equal(filter.ToolReferences, []string{"file_read", "code_search", "ast_search", "evidence_read"}) {
+		t.Fatalf("quick verification requires its own protocol: %+v", filter)
+	}
+}

@@ -290,6 +290,7 @@ func TestApplyResumeLine_ReviewItemDone(t *testing.T) {
 		NewPath:     "handler.go",
 		Fingerprint: "fp-handler",
 		Comments:    []model.LlmComment{{Content: "potential nil deref"}},
+		Questions:   []string{"Which caller supplies nil?"},
 	})
 	s.applyResumeLine(line)
 	if s.CompletedCount() != 1 {
@@ -298,6 +299,13 @@ func TestApplyResumeLine_ReviewItemDone(t *testing.T) {
 	item, ok := s.Item("fp-handler")
 	if !ok {
 		t.Fatal("missing fp-handler")
+	}
+	if len(item.Questions) != 1 || item.Questions[0] != "Which caller supplies nil?" {
+		t.Fatalf("lost questions: %+v", item)
+	}
+	item.Questions[0] = "mutated"
+	if s.Items["fp-handler"].Questions[0] == "mutated" {
+		t.Fatal("mutated cache")
 	}
 	if item.FilePath != "handler.go" {
 		t.Errorf("FilePath = %q", item.FilePath)

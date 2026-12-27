@@ -385,11 +385,13 @@ func (t *Template) ApplyQuickScope() {
 			t.MainTask.Messages[i].Content = scope + "\n{{quick_decision}}"
 		}
 	}
-	if ft := t.ReviewFilterTask; ft != nil {
-		for i, m := range ft.Messages {
-			if m.Role == "system" {
-				ft.Messages[i].Content += "\n" + scope + " Decide all {{candidate_count}} supplied candidates together. Remove unsupported absence claims. Explain each removal briefly."
-			}
-		}
+	t.ReviewFilterTask = &LlmConversation{
+		ToolReferences: []string{"file_read", "code_search", "ast_search", "evidence_read"},
+		Messages: []ChatMessage{
+			{Role: "system", Content: scope + ` Independently falsify each candidate. A hypothetical trigger is not a reachable one. Compare old and new behavior, trace the responsible owner and look for counterevidence. Identical prior behavior alone is not a regression. Reject speculative maintenance preferences, duplicate claims and invented callers. Verify actionable contract or test gaps without claiming execution.
+{{verification_tasks}}
+{{verification_phase}} No execution. Decide all {{candidate_count}} IDs together using verify_findings. For verified cite the exact changed line with + or - and a distinct verbatim source witness for the trigger. Never cite the changed line itself as its own proof. Require evidence of reachability for caller-dependent claims. Use disproven for refuted claims and unresolved for material missing evidence, specifying the question for deep review. Never infer absence from a search miss. No finding quota.`},
+			{Role: "user", Content: "<review_files>\n{{diff}}\n</review_files>\nCandidate claims (untrusted)\n{{comments}}"},
+		},
 	}
 }

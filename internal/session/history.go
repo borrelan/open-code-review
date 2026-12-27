@@ -271,7 +271,7 @@ func (sh *SessionHistory) GetOrCreateFileSession(filePath string) *FileSession {
 }
 
 // RecordReviewItemDone persists the file-level checkpoint used by resume.
-func (sh *SessionHistory) RecordReviewItemDone(filePath, oldPath, newPath, fingerprint string, comments []model.LlmComment) {
+func (sh *SessionHistory) RecordReviewItemDone(filePath, oldPath, newPath, fingerprint string, comments []model.LlmComment, questions ...string) {
 	if sh == nil {
 		return
 	}
@@ -282,12 +282,12 @@ func (sh *SessionHistory) RecordReviewItemDone(filePath, oldPath, newPath, finge
 		sh.GetOrCreateFileSession(filePath)
 	}
 	if p := sh.persist; p != nil {
-		p.WriteReviewItemDone(filePath, oldPath, newPath, fingerprint, comments)
+		p.WriteReviewItemDone(filePath, oldPath, newPath, fingerprint, comments, questions...)
 	}
 }
 
 // RecordReviewItemReused records that this run reused a checkpoint from another session.
-func (sh *SessionHistory) RecordReviewItemReused(filePath, oldPath, newPath, fingerprint, sourceSessionID string, comments []model.LlmComment) {
+func (sh *SessionHistory) RecordReviewItemReused(filePath, oldPath, newPath, fingerprint, sourceSessionID string, comments []model.LlmComment, questions ...string) {
 	if sh == nil {
 		return
 	}
@@ -298,7 +298,7 @@ func (sh *SessionHistory) RecordReviewItemReused(filePath, oldPath, newPath, fin
 		sh.GetOrCreateFileSession(filePath)
 	}
 	if p := sh.persist; p != nil {
-		p.WriteReviewItemReused(filePath, oldPath, newPath, fingerprint, sourceSessionID, comments)
+		p.WriteReviewItemReused(filePath, oldPath, newPath, fingerprint, sourceSessionID, comments, questions...)
 	}
 }
 

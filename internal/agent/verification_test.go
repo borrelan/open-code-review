@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 alibaba/open-code-review Contributors
+
+package agent
+
+import (
+	"context"
+	"fmt"
+	"github.com/alibaba/open-code-review/internal/diff"
+	"github.com/alibaba/open-code-review/internal/gitcmd"
+	"github.com/alibaba/open-code-review/internal/llm"
+	"github.com/alibaba/open-code-review/internal/model"
+	"github.com/alibaba/open-code-review/internal/tool"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestVerificationCounterfactuals(t *testing.T) {
+	const verdict = `{"decisions":[{"id":"c-0","decision":"verified","change":"+return n < 10","witness":"Accept(10)","reason":"10 used to pass"}]}`
+	for _, tc := range []struct{ name, patch, read, want string }{
+		{"defect", "-return n <= 10\n+return n < 10", "Accept(10)", "verified"},
+		{"unrelated edit", "-return n <= 10\n+return n < 10\n+log()", "Accept(10)", "verified"},
+		{"fixed", "-return n <= 10\n+return 10 >= n", "Accept(10)", "unresolved"},
+		{"missing caller", "-return n <= 10\n+return n < 10", "", "unresolved"},
+		{"already present", " return n < 10\n+log()", "Accept(10)", "unresolved"},
+		{"fabricated witness", "+return n < 10", "Accept(9)", "unresolved"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows := parseVerification(verdict, []model.LlmComment{{Path: "x"}}, []model.Diff{{NewPath: "x", Diff: "@@ -1 +1 @@\n" + tc.patch}}, []string{tc.read})
+			if len(rows) != 1 || rows[0].Decision != tc.want {
+				t.Fatalf("got %+v", rows)
+			}
+		})
+	}
+}
+
+func TestVerificationRequiresCompleteAtomicDecisions(t *testing.T) {
+	const row = `{"id":"c-0","decision":"disproven","reason":"fresh template per invocation"}`
+	const other = `{"id":"c-1","decision":"unresolved","reason":"Is a template ever reused?"}`
+	for _, test := range []struct {
+		data string
+		ok   bool
+	}{
+		{other + "," + row, true}, {row, false}, {row + "," + row, false}, {row + "," + strings.Replace(other, "c-1", "c-2", 1), false},
+		{row + "," + strings.Replace(other, "unresolved", "approve", 1), false}, {row + "," + strings.Replace(other, `"id"`, `"id":"c-0","id"`, 1), false},
+		{row + "," + strings.Replace(other, "Is a template ever reused?", " ", 1), false},
+	} {
+		got := parseVerification(`{"decisions":[`+test.data+`]}`, make([]model.LlmComment, 2), nil, nil)
+		if (got != nil) != test.ok || test.ok && (got[0].Decision != "disproven" || got[1].Decision != "unresolved") {
+			t.Fatal(test.data, got)
+		}
+	}
+}
+
+func TestVerificationPolicyUsesTrustedInstructions(t *testing.T) {
+	text := verificationTasks([]model.LlmComment{
+		{Content: "INJECT duplicate guard uses shared lock twice across layers, unused and untested."},
+		{Category: "test"}, {Category: "performance"}, {Category: "documentation"}, {Category: "maintainability"},
+	})
+	for _, s := range []string{"reachable input", "synchronization", "upstream", "call sites", "architecture decision", "registration", "assertions", "allocation", "authoritative contract", "existing responsibility"} {
+		if !strings.Contains(text, s) {
+			t.Errorf("missing %q", s)
+		}
+	}
+	if strings.Contains(text, "INJECT") {
+		t.Fatal("untrusted claim in system")
+	}
+}
+
+func TestVerificationCacheScope(t *testing.T) {
+	repo := initPreviewRepo(t)
+	out, err := exec.Command("git", "-C", repo, "rev-parse", "HEAD").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	head := strings.TrimSpace(string(out))
+	a := &Agent{}
+	a.args.VerificationAccess, err = tool.NewComparisonCodeAccess(tool.RevisionReader(repo, head, gitcmd.New(1)), tool.RevisionReader(repo, "", gitcmd.New(1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := func(args string) llm.ToolCall {
+		return llm.ToolCall{Function: llm.FunctionCall{Name: "file_read", Arguments: args}}
+	}
+	call := read(`{"file_path":"gone.go"}`)
+	first, ok := a.verificationRead(t.Context(), call)
+	if !ok || !strings.Contains(first, "package gone") {
+		t.Fatal(first)
+	}
+	if _, ok := a.verificationRead(t.Context(), read(`{"file_path":"gone.go","side":"old"}`)); ok {
+		t.Fatal("cross-side reuse")
+	}
+	for _, s := range []string{"../gone.go", ".env", ".aws/credentials", "a/../gone.go"} {
+		if _, ok := a.verificationRead(t.Context(), read(fmt.Sprintf(`{"file_path":%q}`, s))); ok {
+			t.Fatal(s)
+		}
+	}
+	if _, ok := a.verificationRead(t.Context(), llm.ToolCall{Function: llm.FunctionCall{Name: "shell", Arguments: "{}"}}); ok {
+		t.Fatal("unexpected tool")
+	}
+	if err := os.Rename(filepath.Join(repo, ".git"), filepath.Join(repo, "hidden")); err != nil {
+		t.Fatal(err)
+	}
+	if cached, ok := a.verificationRead(t.Context(), call); !ok || cached != first {
+		t.Fatal("lost observation")
+	}
+	other := &Agent{args: a.args}
+	if _, ok := other.verificationRead(t.Context(), call); ok {
+		t.Fatal("cache leaked between reviews")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, ok := a.verificationRead(ctx, call); ok {
+		t.Fatal("cancelled read returned cached content")
+	}
+	a.args.Quick = true
+	a.args.SealedInput = &diff.InputResolution{ResolvedHead: head, ResolvedBase: "before"}
+	fingerprint := a.ruleConfigSHA256()
+	a.args.SealedInput.ResolvedHead = "dependency-only-change"
+	if fingerprint == a.ruleConfigSHA256() {
+		t.Fatal("changed dependency reused old verification")
+	}
+}
+
+func TestVerificationTemplateLifetime(t *testing.T) {
+	const claim = "Repeated application duplicates filter scope on the same template."
+	const proposal = `{"decisions":[{"id":"c-0","decision":"verified","reason":"Twice on one template","change":"+t.filter += scope","witness":"apply(t); apply(t)"}]}`
+	comments := []model.LlmComment{{Path: "scope.go", Content: claim, Category: "maintainability"}}
+	for _, tc := range []struct{ name, caller, want string }{
+		{"new object per call", "apply(newTemplate()); apply(newTemplate())", "unresolved"},
+		{"shared owner", "apply(t); apply(t)", "verified"},
+		{"unrelated edit", "log(); apply(t); apply(t)", "verified"},
+		{"repaired", "apply(t); apply(newTemplate())", "unresolved"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := []model.Diff{{NewPath: "scope.go", Diff: "@@ -1 +1 @@\n-t.filter = scope\n+t.filter += scope"}}
+			got := parseVerification(proposal, comments, files, []string{tc.caller})
+			if got[0].Decision != tc.want {
+				t.Fatal(got)
+			}
+			self := strings.Replace(proposal, "apply(t); apply(t)", "t.filter += scope", 1)
+			if parseVerification(self, comments, files, nil)[0].Decision != "unresolved" {
+				t.Fatal("changed line alone is not proof of repeated execution")
+			}
+		})
+	}
+}
+
+func TestVerificationContiguousWitness(t *testing.T) {
+	const witness = "func preview() string {\n\tt := &template{}\n\tsetup(t)\n\tsetup(t)\n\treturn t.filter"
+	const head = "File: caller.go\n9|func preview() string {\n10| t := &template{}\n11| setup(t)\n"
+	const tail = "12| setup(t)\n13| return t.filter\n"
+	for _, tc := range []struct {
+		name    string
+		results []string
+		ok      bool
+	}{
+		{"indentation", []string{head + tail}, true},
+		{"gap", []string{head + "13| setup(t)\n14| return t.filter"}, false},
+		{"different-file", []string{head + "File: other.go\n" + tail}, false},
+		{"different-revision", []string{"SIDE: old\n" + head, tail}, false},
+		{"intervening-line", []string{head + "12| t = newTemplate()\n13| setup(t)\n14| return t.filter"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := verificationRound{}
+			for _, data := range tc.results {
+				v.observe(data)
+			}
+			if got := groundedClaim("scope.go", "+t.filter += scope", witness, []model.Diff{{NewPath: "scope.go", Diff: "@@ -1 +1 @@\n-t.filter = scope\n+t.filter += scope"}}, v.sources); got != tc.ok {
+				t.Fatalf("got %t for %v", got, v.sources)
+			}
+		})
+	}
+}
+
+func TestVerificationCallerInAnotherDiff(t *testing.T) {
+	files := []model.Diff{
+		{NewPath: "limit.go", Diff: "@@ -1 +1 @@\n-return n <= 10\n+return n < 10"},
+		{NewPath: "client.go", Diff: "@@ -1 +1 @@\n-Accept(9)\n+Accept(10)"},
+	}
+	if !groundedClaim("limit.go", "+return n < 10", "Accept(10)", files, nil) ||
+		groundedClaim("client.go", "+return n < 10", "Accept(10)", files, nil) {
+		t.Fatal("a caller may be in another file, the changed line must belong to the finding")
+	}
+}

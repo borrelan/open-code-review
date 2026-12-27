@@ -72,10 +72,23 @@ coverage. Rebuild the image when updating the parser scripts or grammar pins.
 
 For a first pass, use `ocr review --quick --from BASE --to HEAD --collect
 --analysis-image IMAGE`. This mode sends grouped changes and prepared evidence,
-keeps per-path assessments and validates findings. It offers only comment and
-completion tools. Unanswered questions appear as investigation_needed notices
-separate from findings. Omit --quick for a separate full investigation.
-The two passes have distinct review identities.
+and requires an assessment per selected path. Only the initial reviewer has
+just comment and completion tools. Each group with candidates receives an
+independent verification request. The verifier can request one batch of
+read-only Git searches, source ranges, structural searches when available,
+and prepared evidence. Source reads use the pinned old or new tree. No MCP
+tools or project commands are available to the verifier.
+
+A verified comment needs an exact changed line in its own file and a matching
+source excerpt for the trigger. A caller may supply that excerpt in a different
+file. The model judges whether that evidence supports
+the claim. Disproven claims remain in the private session journal. Unresolved
+claims appear as `investigation_needed` questions. An invalid or unavailable
+decision leaves the group incomplete and withholds its proposals. Resume reuses
+completed decisions and questions only for matching input and policy, including
+the full comparison endpoints. A dependency-only commit invalidates reuse.
+Omit `--quick` for a separate full investigation. Deep review remains opt-in
+when the bridge is configured for quick reviews.
 
 Only standalone `ocr collect --allow-project-commands` enables execution of
 repository commands. Reserve this for trusted inputs, including the head

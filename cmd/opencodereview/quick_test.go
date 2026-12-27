@@ -89,14 +89,80 @@ func TestQuickReviewRequiresDirectEvidenceForAbsence(t *testing.T) {
 			if strings.Contains(text, "Invented guard.") || !strings.Contains(text, "No caller validates inputs.") {
 				t.Error("unexpected filter candidates")
 			}
-			sendWorkspaceToolCalls(t, w, workspaceToolCall("filter", "report_incorrect_comments", `{"analysis":["c-1 lacks evidence about the callers"],"comment_ids":["c-1"]}`))
+			sendWorkspaceToolCalls(t, w, workspaceToolCall("filter", "verify_findings", `{"decisions":[{"id":"c-1","decision":"unresolved","reason":"Which callers enforce the boundary?"},{"id":"c-0","decision":"verified","reason":"The input 10 is no longer accepted","change":"+func Accept(n int) bool { return n < 10 }","witness":"return n <= 10"}]}`))
 		default:
 			t.Error("unexpected extra round")
 			sendWorkspaceToolCalls(t, w, workspaceToolCall("done", "task_done", fixtureDoneArgs("input.go")))
 		}
 	})
 	out, stderr, err := runReviewCapturingBoth(t, repo, "json", "--quick")
-	if err != nil || calls.Load() != 2 || !strings.Contains(out, "inclusive boundary") || strings.Contains(out, "No caller validates inputs.") || !strings.Contains(out, "quick_anchor_unverified") || strings.Contains(out, "Invented guard.") {
+	if err != nil || calls.Load() != 2 || !strings.Contains(out, "Which callers enforce") || !strings.Contains(out, "inclusive boundary") || strings.Contains(out, "No caller validates inputs.") || !strings.Contains(out, "quick_anchor_unverified") || strings.Contains(out, "Invented guard.") {
 		t.Fatalf("quick filter %v %d %.500s %.500s", err, calls.Load(), out, stderr)
+	}
+}
+
+func TestQuickVerificationUsesSealedCaller(t *testing.T) {
+	repo, _ := initRepoWithCommit(t, "base")
+	commitFile(t, repo, "caller.go", "package input\nfunc Use() bool { return Accept(10) }\n", "caller")
+	commitFile(t, repo, "input.go", "package input\nfunc Accept(n int) bool { return n <= 10 }\n", "original")
+	commitFile(t, repo, "input.go", "package input\nfunc Accept(n int) bool { return n < 10 }\n", "change")
+	freshOCRHome(t)
+	var calls atomic.Int32
+	startWorkspaceToolModel(t, func(w http.ResponseWriter, req llm.ChatRequest) {
+		var text string
+		for _, m := range req.Messages {
+			text += m.ExtractText()
+		}
+		switch calls.Add(1) {
+		case 1:
+			sendWorkspaceToolCalls(t, w, workspaceToolCall("r", "code_comment", `{"comments":[{"path":"input.go","category":"bug","severity":"medium","existing_code":"func Accept(n int) bool { return n < 10 }","content":"Use now rejects its boundary input."}]}`), workspaceToolCall("d", "task_done", fixtureDoneArgs("input.go")))
+		case 2:
+			for _, d := range req.Tools {
+				switch d.Function.Name {
+				case "verify_findings", "file_read", "code_search", "ast_search":
+				default:
+					t.Error(d.Function.Name)
+				}
+			}
+			if !strings.Contains(text, "return Accept(10)") || !strings.Contains(text, "one batch") || !strings.Contains(text, "counterevidence") || !strings.Contains(text, "reachable") {
+				t.Error("missing verification policy")
+			}
+			sendWorkspaceToolCalls(t, w, workspaceToolCall("caller", "file_read", `{"file_path":"caller.go","start_line":1,"end_line":2}`), workspaceToolCall("old", "file_read", `{"file_path":"input.go","side":"old","start_line":2,"end_line":2}`), workspaceToolCall("secret", "file_read", `{"file_path":".env","start_line":1,"end_line":1}`))
+		case 3:
+			for _, msg := range req.Messages {
+				if msg.Role == "assistant" || msg.Role == "tool" {
+					t.Error("previous read requests leaked into decision")
+				}
+			}
+			if !strings.Contains(req.Messages[0].ExtractText(), "Decision only") || strings.Contains(req.Messages[0].ExtractText(), "one batch") || len(req.Tools) != 1 || req.Tools[0].Function.Name != "verify_findings" || !strings.Contains(text, "return Accept(10)") || !strings.Contains(text, "SIDE: old") || !strings.Contains(text, "unavailable") {
+				t.Errorf("wrong verifier evidence %.500s", text[max(0, len(text)-500):])
+			}
+			sendWorkspaceToolCalls(t, w, workspaceToolCall("verified", "verify_findings", `{"decisions":[{"id":"c-0","decision":"verified","reason":"Use passes exactly 10","change":"+func Accept(n int) bool { return n < 10 }","witness":"return Accept(10)"}]}`))
+		default:
+			t.Error("unexpected verifier round")
+			http.Error(w, "unexpected", 400)
+		}
+	})
+	out, stderr, err := runReviewCapturingBoth(t, repo, "json", "--quick")
+	if err != nil || calls.Load() != 3 || !strings.Contains(out, "Use now rejects") {
+		t.Fatalf("verification %v %d %.500s %.500s", err, calls.Load(), out, stderr)
+	}
+}
+
+func TestQuickVerificationUnavailableWithholdsProposals(t *testing.T) {
+	repo, _ := initRepoWithCommit(t, "base")
+	commitFile(t, repo, "scope.go", "package input\nfunc Apply(t *Template) { t.filter += scope }\n", "change")
+	freshOCRHome(t)
+	var calls atomic.Int32
+	startWorkspaceToolModel(t, func(w http.ResponseWriter, req llm.ChatRequest) {
+		if calls.Add(1) == 1 {
+			sendWorkspaceToolCalls(t, w, workspaceToolCall("r", "code_comment", `{"comments":[{"path":"scope.go","category":"maintainability","severity":"low","existing_code":"func Apply(t *Template) { t.filter += scope }","content":"Repeated initialization duplicates filter instructions."}]}`), workspaceToolCall("done", "task_done", fixtureDoneArgs("scope.go")))
+			return
+		}
+		sendWorkspaceToolCalls(t, w, workspaceToolCall("bypass", "approve_all_comments", "{}"))
+	})
+	out, stderr, err := runReviewCapturingBoth(t, repo, "json", "--quick")
+	if calls.Load() != 3 || strings.Contains(out, "Repeated initialization") || !strings.Contains(out, "unverified candidates withheld") || !strings.Contains(out, `"status": "failed"`) {
+		t.Fatalf("unsafe verifier failure %v %d %.700s %.300s", err, calls.Load(), out, stderr)
 	}
 }

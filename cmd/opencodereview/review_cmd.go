@@ -293,6 +293,14 @@ func executeReviewContext(ctx context.Context, opts reviewOptions) (retErr error
 	args.LLMClient = rt.Client
 	args.RetryCollector = rt.RetryCollector
 	args.Tools = tools
+	if opts.quick {
+		defs, err := loadToolDefs(cc.Template.ReviewFilterTask.ToolReferences)
+		if err != nil {
+			return fmt.Errorf("verification tools: %w", err)
+		}
+		args.VerificationDefs = availableReviewToolDefs(defs, cc.RepoDir, opts.evidenceBundle())
+		args.VerificationAccess = codeTools.access
+	}
 	args.PlanToolDefs = planToolDefs
 	args.MainToolDefs = mainToolDefs
 	args.CommentCollector = rt.Collector

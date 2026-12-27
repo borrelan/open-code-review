@@ -233,13 +233,13 @@ func (jw *jsonlWriter) WriteSessionStart(startTime time.Time) string {
 }
 
 // WriteReviewItemDone writes a file-level resume checkpoint for a completed diff.
-func (jw *jsonlWriter) WriteReviewItemDone(filePath, oldPath, newPath, fingerprint string, comments []model.LlmComment) string {
-	return jw.writeReviewItemRecord("review_item_done", filePath, oldPath, newPath, fingerprint, "", "", comments)
+func (jw *jsonlWriter) WriteReviewItemDone(filePath, oldPath, newPath, fingerprint string, comments []model.LlmComment, questions ...string) string {
+	return jw.writeReviewItemRecord("review_item_done", filePath, oldPath, newPath, fingerprint, "", "", comments, questions...)
 }
 
 // WriteReviewItemReused writes a checkpoint reused from a previous session.
-func (jw *jsonlWriter) WriteReviewItemReused(filePath, oldPath, newPath, fingerprint, sourceSessionID string, comments []model.LlmComment) string {
-	return jw.writeReviewItemRecord("review_item_reused", filePath, oldPath, newPath, fingerprint, sourceSessionID, "", comments)
+func (jw *jsonlWriter) WriteReviewItemReused(filePath, oldPath, newPath, fingerprint, sourceSessionID string, comments []model.LlmComment, questions ...string) string {
+	return jw.writeReviewItemRecord("review_item_reused", filePath, oldPath, newPath, fingerprint, sourceSessionID, "", comments, questions...)
 }
 
 // WriteReviewItemFailed writes a file-level checkpoint for a failed diff.
@@ -247,7 +247,7 @@ func (jw *jsonlWriter) WriteReviewItemFailed(filePath, oldPath, newPath, fingerp
 	return jw.writeReviewItemRecord("review_item_failed", filePath, oldPath, newPath, fingerprint, "", errorMsg, nil)
 }
 
-func (jw *jsonlWriter) writeReviewItemRecord(recordType, filePath, oldPath, newPath, fingerprint, sourceSessionID, errorMsg string, comments []model.LlmComment) string {
+func (jw *jsonlWriter) writeReviewItemRecord(recordType, filePath, oldPath, newPath, fingerprint, sourceSessionID, errorMsg string, comments []model.LlmComment, questions ...string) string {
 	uuid := generateUUID()
 
 	jw.mu.Lock()
@@ -263,6 +263,9 @@ func (jw *jsonlWriter) writeReviewItemRecord(recordType, filePath, oldPath, newP
 		"newPath":     newPath,
 		"fingerprint": fingerprint,
 		"model":       jw.model,
+	}
+	if len(questions) > 0 {
+		rec["questions"] = questions
 	}
 	if len(comments) > 0 {
 		rec["comments"] = comments

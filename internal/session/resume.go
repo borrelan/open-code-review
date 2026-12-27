@@ -58,6 +58,7 @@ type ResumeItem struct {
 	NewPath     string
 	Fingerprint string
 	Comments    []model.LlmComment
+	Questions   []string
 }
 
 // RetryRange is a locator, never a result or a coverage checkpoint.
@@ -133,6 +134,7 @@ type resumeRecord struct {
 	SourceSessionID string             `json:"sourceSessionId"`
 	Error           string             `json:"error"`
 	Comments        []model.LlmComment `json:"comments"`
+	Questions       []string           `json:"questions,omitempty"`
 	RunManifest     *RunManifest       `json:"run_manifest"`
 }
 
@@ -237,6 +239,7 @@ func (s *ResumeState) applyResumeLine(line []byte) error {
 			NewPath:     rec.NewPath,
 			Fingerprint: rec.Fingerprint,
 			Comments:    copyLlmComments(rec.Comments),
+			Questions:   rec.Questions,
 		}
 	case "review_item_failed":
 		if rec.Fingerprint != "" {
@@ -312,6 +315,7 @@ func (s *ResumeState) Item(fingerprint string) (ResumeItem, bool) {
 		return ResumeItem{}, false
 	}
 	item.Comments = copyLlmComments(item.Comments)
+	item.Questions = append([]string(nil), item.Questions...)
 	return item, true
 }
 
