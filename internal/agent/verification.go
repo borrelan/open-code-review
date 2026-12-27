@@ -56,11 +56,16 @@ func verificationTasks(comments []model.LlmComment) string {
 			goal = "Identify the regression that current assertions would miss and check existing coverage."
 		case "performance":
 			goal = "Trace a reachable workload and show the added work or allocation."
-		case "maintainability", "style":
+		case "style":
+			goal = "Require an explicit repository policy witness. An example of the style or bundled guidance cannot establish a project rule."
+		case "maintainability":
 			goal = "Show an existing responsibility or contract harmed by this change, not hypothetical future reuse."
 		}
 		if rustMoveClaim(cm) {
 			goal = "Check the actual type definition for a non-Copy field or Drop implementation. A use site, reference or dependency version cannot prove a move error. Missing type evidence means unresolved."
+		}
+		if cm.SuggestionCode != "" {
+			goal += " Validate the proposed fix against its caller, failure and recovery paths. Withhold unsafe remedies."
 		}
 		fmt.Fprintf(&b, "c-%d: %s", i, goal)
 		for _, rule := range []struct {
@@ -97,22 +102,28 @@ func newVerificationRound(reads []llm.ToolDef, total int) *verificationRound {
 		"type": "object", "additionalProperties": false, "required": []string{"decisions"},
 		"properties": map[string]any{"decisions": map[string]any{
 			"type": "array", "minItems": total, "maxItems": total,
-			"items": map[string]any{"type": "object", "additionalProperties": false, "required": []string{"id", "decision", "reason"},
+			"items": map[string]any{"type": "object", "additionalProperties": false, "required": []string{"id", "decision", "reason", "change", "witness"},
 				"properties": map[string]any{
 					"id":       map[string]any{"type": "string", "enum": ids},
 					"decision": map[string]any{"type": "string", "enum": []string{"verified", "disproven", "unresolved"}},
 					"reason":   map[string]any{"type": "string", "minLength": 1, "description": "Brief deciding fact or unanswered material question."},
 					"question": map[string]any{"type": "string", "minLength": 1, "description": "Optional separate follow-up question for unresolved decisions only."},
-					"change":   map[string]any{"type": "string", "description": "Required for verified. One exact + or - line including its prefix from this file."},
-					"witness":  map[string]any{"type": "string", "description": "Required for verified. Quote a distinct source line or excerpt proving the trigger, without line numbers. Never repeat the changed line."},
+					"change":   map[string]any{"type": "string", "description": "Empty string unless verified. One exact + or - line including its prefix from this file."},
+					"witness":  map[string]any{"type": "string", "description": "Empty string unless verified. Quote a distinct source line or excerpt proving the trigger, without line numbers. Never repeat the changed line."},
 				}}}}}
 	decide := llm.ToolDef{Type: "function", Function: llm.FunctionDef{Name: "verify_findings", Description: "Return one independent evidence decision per candidate.", Parameters: params}}
 	return &verificationRound{tools: append([]llm.ToolDef{decide}, reads...)}
 }
 
 type verificationDecision struct {
-	Decision string
-	Reason   string
+	Decision        string
+	Reason          string
+	missingCitation bool
+}
+
+// Never discard a settled sibling decision to repair a malformed citation.
+func missingBatchCitations(rows []verificationDecision) bool {
+	return len(rows) > 0 && !slices.ContainsFunc(rows, func(row verificationDecision) bool { return !row.missingCitation })
 }
 
 func parseVerification(raw string, comments []model.LlmComment, files []model.Diff, sources []string) []verificationDecision {
@@ -156,11 +167,15 @@ func parseVerification(raw string, comments []model.LlmComment, files []model.Di
 		if strings.TrimSpace(reason) == "" {
 			return nil
 		}
+		missing := decision == "verified" && (strings.TrimSpace(change) == "" || strings.TrimSpace(witness) == "")
 		switch decision {
 		case "verified":
 			if !groundedClaim(comments[i].Path, change, witness, files, sources) {
 				decision = "unresolved"
 				reason = fmt.Sprintf("Which changed line and reachable trigger support candidate %s at line %d? The supplied citation could not be confirmed.", id, comments[i].StartLine)
+			} else if emptyHandler.MatchString(comments[i].SuggestionCode) {
+				decision = "unresolved"
+				reason = fmt.Sprintf("How would the proposed change at line %d preserve failure reporting and recovery instead of silently discarding errors?", comments[i].StartLine)
 			} else if rustMoveClaim(comments[i]) && !moveWitness(comments[i].Content, witness) {
 				decision = "unresolved"
 				reason = fmt.Sprintf("Which type definition or Drop implementation proves the value at line %d cannot be copied?", comments[i].StartLine)
@@ -172,16 +187,18 @@ func parseVerification(raw string, comments []model.LlmComment, files []model.Di
 		default:
 			return nil
 		}
-		decisions[i] = verificationDecision{decision, reason}
+		decisions[i] = verificationDecision{decision, reason, missing}
 	}
 	return decisions
 }
 
 var (
-	moveClaim  = regexp.MustCompile("(?i)\\b(?:E0507|non[- ]copy|(?:not|doesn't|cannot|isn't)(?: implement)? +`?Copy)\\b")
-	typeOwner  = regexp.MustCompile(`\b(struct|enum|impl\s+Drop\s+for)\s+([A-Za-z_][A-Za-z0-9_]*)\b`)
-	ownedField = regexp.MustCompile(`[(,:]\s*(?:String\b|(?:Vec|Box|Rc|Arc)\s*<)`)
-	copyTrait  = regexp.MustCompile(`\bCopy\b`)
+	// An empty handler in a proposed edit needs review even if the underlying defect is real.
+	emptyHandler = regexp.MustCompile(`\bcatch\s*(?:\(\s*(?:async\s*)?(?:\([^()]*\)|[\w$]+)\s*=>|(?:\([^()]*\))?)\s*\{\s*\}`)
+	moveClaim    = regexp.MustCompile("(?i)\\b(?:E0507|non[- ]copy|(?:not|doesn't|cannot|isn't)(?: implement)? +`?Copy)\\b")
+	typeOwner    = regexp.MustCompile(`\b(struct|enum|impl\s+Drop\s+for)\s+([A-Za-z_][A-Za-z0-9_]*)\b`)
+	ownedField   = regexp.MustCompile(`[(,:]\s*(?:String\b|(?:Vec|Box|Rc|Arc)\s*<)`)
+	copyTrait    = regexp.MustCompile(`\bCopy\b`)
 )
 
 func rustMoveClaim(c model.LlmComment) bool {

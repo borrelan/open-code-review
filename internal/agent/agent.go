@@ -2215,9 +2215,9 @@ func (a *Agent) filterGroupRound(ctx context.Context, g FileGroup, from, baselin
 		}
 	}
 	if rule != "" {
-		msg := llm.NewTextMessage("user", "Applicable project rules\n"+rule)
+		msg := llm.NewTextMessage("user", "Review guidance (may include OCR defaults). Only attribute rules to this repository when supported by repository evidence.\n"+rule)
 		if limit > 0 && countMessagesTokens(append(messages, msg)) > limit {
-			a.recordWarning("review_filter_context_omitted", groupKey, "project rules exceeded the prompt budget")
+			a.recordWarning("review_filter_context_omitted", groupKey, "review guidance exceeded the prompt budget")
 		} else {
 			messages = append(messages, msg)
 		}
@@ -2311,6 +2311,15 @@ func (a *Agent) filterGroupRound(ctx context.Context, g FileGroup, from, baselin
 			}
 			if len(calls) == 1 && calls[0].Function.Name == "verify_findings" {
 				rows := parseVerification(calls[0].Function.Arguments, candidateComments, g.Diffs, verification.sources)
+				if attempt+1 < requests && missingBatchCitations(rows) {
+					correction := llm.NewTextMessage("user", "Every verified decision omitted change or witness. Resubmit all IDs once with both fields. Use the exact signed diff line in change and a separate verbatim source quote in witness. If unsupported, use unresolved with empty citations.")
+					retry := append(messages, correction)
+					if limit <= 0 || countMessagesTokens(retry) <= limit {
+						messages = retry
+						tools = verification.tools[:1]
+						continue
+					}
+				}
 				if rows != nil {
 					audit, _ := json.Marshal(rows)
 					rec.AddToolResult("verify_findings", calls[0].Function.Arguments, string(audit))
@@ -2405,18 +2414,20 @@ func (a *Agent) filterGroupRound(ctx context.Context, g FileGroup, from, baselin
 // buildGroupFilterCommentsJSON serializes comments with path info for group-level filtering.
 func buildGroupFilterCommentsJSON(comments []model.LlmComment) string {
 	type filterComment struct {
-		ID           string `json:"id"`
-		Path         string `json:"path"`
-		Content      string `json:"content"`
-		ExistingCode string `json:"existing_code,omitempty"`
+		ID             string `json:"id"`
+		Path           string `json:"path"`
+		Content        string `json:"content"`
+		ExistingCode   string `json:"existing_code,omitempty"`
+		SuggestionCode string `json:"suggestion_code,omitempty"`
 	}
 	items := make([]filterComment, len(comments))
 	for i, cm := range comments {
 		items[i] = filterComment{
-			ID:           fmt.Sprintf("c-%d", i),
-			Path:         cm.Path,
-			Content:      cm.Content,
-			ExistingCode: cm.ExistingCode,
+			ID:             fmt.Sprintf("c-%d", i),
+			Path:           cm.Path,
+			Content:        cm.Content,
+			ExistingCode:   cm.ExistingCode,
+			SuggestionCode: cm.SuggestionCode,
 		}
 	}
 	data, _ := json.Marshal(items)

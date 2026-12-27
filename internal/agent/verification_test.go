@@ -276,3 +276,41 @@ func TestVerificationRustMoveRequiresTypeEvidence(t *testing.T) {
 		}
 	}
 }
+
+func TestVerificationChecksProposedRepair(t *testing.T) {
+	const verdict = `{"decisions":[{"id":"c-0","decision":"verified","change":"+await release();","witness":"await release(id);","reason":"release can fail"}]}`
+	files := []model.Diff{{NewPath: "worker.mjs", Diff: "@@ -1 +1 @@\n+await release();"}}
+	for _, tc := range []struct{ patch, want string }{
+		{"await release().catch(() => {});", "unresolved"},
+		{"await release().catch( async err => {  });", "unresolved"},
+		{"try { await release() } catch (err) {}", "unresolved"},
+		{"await release().catch(err => { throw err });", "verified"},
+		{"await release().catch(recordFailure);", "verified"},
+		{"", "verified"},
+	} {
+		comments := []model.LlmComment{{Path: "worker.mjs", SuggestionCode: tc.patch}}
+		if tc.patch != "" && !strings.Contains(buildGroupFilterCommentsJSON(comments), `"suggestion_code"`) {
+			t.Fatal("repair missing from verification input")
+		}
+		got := parseVerification(verdict, comments, files, []string{"await release(id);"})
+		if len(got) != 1 || got[0].Decision != tc.want {
+			t.Errorf("%q: %+v", tc.patch, got)
+		}
+	}
+}
+
+func TestVerificationMissingChangesCorrection(t *testing.T) {
+	raw := `{"decisions":[{"id":"c-0","decision":"verified","reason":"wrong multiplier","witness":"milliseconds"},{"id":"c-1","decision":"verified","reason":"exclusive endpoint","witness":"inclusive"}]}`
+	parse := func(s string) []verificationDecision {
+		return parseVerification(s, make([]model.LlmComment, 2), nil, nil)
+	}
+	if !missingBatchCitations(parse(raw)) {
+		t.Fatal("uncited batch must request correction")
+	}
+	for _, v := range []string{`"decision":"unresolved"`, `"decision":"disproven"`, `"decision":"verified","change":"+x"`} {
+		rows := parse(strings.Replace(raw, `"decision":"verified"`, v, 1))
+		if len(rows) != 2 || missingBatchCitations(rows) || rows[1].Decision != "unresolved" {
+			t.Fatalf("must preserve mixed decisions %+v", rows)
+		}
+	}
+}
