@@ -151,12 +151,9 @@ func discover(root string) (Profile, error) {
 	native := false
 	manager := "npm"
 	if has("package.json") {
-		raw, err := os.ReadFile(filepath.Join(root, "package.json"))
+		raw, err := readDiscoveryDocument(filepath.Join(root, "package.json"), "package manifest")
 		if err != nil {
 			return p, err
-		}
-		if len(raw) > maxDocumentBytes {
-			return p, errors.New("package manifest exceeds 64 KiB")
 		}
 		if err := json.Unmarshal(raw, &pkg); err != nil {
 			return p, fmt.Errorf("read project scripts: %w", err)
@@ -232,7 +229,7 @@ func discover(root string) (Profile, error) {
 	}
 	for _, f := range []string{"ruff.toml", ".ruff.toml", "pyproject.toml"} {
 		if has(f) {
-			raw, err := os.ReadFile(filepath.Join(root, f))
+			raw, err := readDiscoveryDocument(filepath.Join(root, f), "tool configuration")
 			if err != nil {
 				return p, err
 			}
@@ -283,4 +280,40 @@ func discover(root string) (Profile, error) {
 		}
 	}
 	return p, nil
+}
+
+func readDiscoveryDocument(path, label string) ([]byte, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("discovery input must be a regular file")
+	}
+	if info.Size() > maxDocumentBytes {
+		return nil, fmt.Errorf("%s exceeds 64 KiB", label)
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	opened, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
+		return nil, errors.New("discovery input must remain the same regular file")
+	}
+	if opened.Size() > maxDocumentBytes {
+		return nil, fmt.Errorf("%s exceeds 64 KiB", label)
+	}
+	raw, err := io.ReadAll(io.LimitReader(file, maxDocumentBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > maxDocumentBytes {
+		return nil, fmt.Errorf("%s exceeds 64 KiB", label)
+	}
+	return raw, nil
 }

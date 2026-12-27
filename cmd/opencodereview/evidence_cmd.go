@@ -89,7 +89,7 @@ func newEvidenceCommand() *cobra.Command {
 				configSHA = hex.EncodeToString(sum[:])
 			}
 			var checks []evidence.Check
-			var bundle *evidence.Bundle
+			var budget evidence.CheckBudget
 			for _, report := range reports {
 				raw, err := readEvidenceFile(ctx, repo, report, evidence.MaxBytes)
 				if err != nil {
@@ -102,11 +102,14 @@ func newEvidenceCommand() *cobra.Command {
 				for i := range imported {
 					imported[i].ConfigSHA256 = configSHA
 				}
-				checks = append(checks, imported...)
-				bundle, err = evidence.New(resolution.ResolvedBase, resolution.ResolvedHead, checks)
-				if err != nil {
+				if err := budget.Add(imported); err != nil {
 					return fmt.Errorf("build evidence bundle: %w", err)
 				}
+				checks = append(checks, imported...)
+			}
+			bundle, err := evidence.New(resolution.ResolvedBase, resolution.ResolvedHead, checks)
+			if err != nil {
+				return fmt.Errorf("build evidence bundle: %w", err)
 			}
 			if err := ctx.Err(); err != nil {
 				return err

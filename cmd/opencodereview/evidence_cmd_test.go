@@ -394,3 +394,29 @@ func TestEvidenceCommandCancellationAndOutputErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestEvidenceImportBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		check evidence.Check
+		count int
+		want  string
+	}{
+		{"checks", evidence.Check{}, 129, "128 checks"},
+		{"findings", evidence.Check{Findings: make([]evidence.Finding, 5001)}, 2, "10000 findings"},
+		{"bytes", evidence.Check{Details: strings.Repeat("x", 1<<20)}, 8, "8 MiB"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var budget evidence.CheckBudget
+			for i := 0; i < tc.count; i++ {
+				err := budget.Add([]evidence.Check{tc.check})
+				if i < tc.count-1 && err != nil {
+					t.Fatalf("premature bound at %d: %v", i, err)
+				}
+				if i == tc.count-1 && (err == nil || !strings.Contains(err.Error(), tc.want)) {
+					t.Fatalf("missing %s bound: %v", tc.name, err)
+				}
+			}
+		})
+	}
+}

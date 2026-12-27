@@ -92,6 +92,31 @@ type Document struct {
 	Content  string `json:"content"`
 }
 
+// CheckBudget bounds retained imports without repeatedly normalizing their prefix.
+type CheckBudget struct{ checks, findings, bytes int }
+
+func (b *CheckBudget) Add(checks []Check) error {
+	for _, check := range checks {
+		b.checks++
+		b.findings += len(check.Findings)
+		if b.checks > maxChecks {
+			return errors.New("evidence exceeds 128 checks")
+		}
+		if b.findings > maxFindings {
+			return errors.New("evidence exceeds 10000 findings")
+		}
+		raw, err := json.Marshal(check)
+		if err != nil {
+			return fmt.Errorf("encode evidence check: %w", err)
+		}
+		b.bytes += len(raw) + 1
+		if b.bytes > MaxBytes {
+			return errors.New("evidence exceeds 8 MiB")
+		}
+	}
+	return nil
+}
+
 func New(base, head string, checks []Check) (*Bundle, error) {
 	b := &Bundle{SchemaVersion: schemaVersion, BaseSHA: base, HeadSHA: head, Checks: checks}
 	if err := b.Validate(base, head); err != nil {

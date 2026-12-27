@@ -7,6 +7,7 @@ package sessiontest
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"testing"
@@ -64,6 +65,8 @@ func Records(t testing.TB, history *session.SessionHistory, key string) map[sess
 	return Read(t, path, key)
 }
 
+// Read requires sequential requests per file/task: response events carry no
+// request identity. Ambiguous concurrent journals are rejected, not guessed.
 func Read(t testing.TB, path, key string) map[session.TaskType][]*TaskRecord {
 	t.Helper()
 	file, err := os.Open(path)
@@ -71,8 +74,17 @@ func Read(t testing.TB, path, key string) map[session.TaskType][]*TaskRecord {
 		t.Fatal(err)
 	}
 	defer file.Close()
+	records, err := readJournal(file, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return records
+}
+
+func readJournal(reader io.Reader, key string) (map[session.TaskType][]*TaskRecord, error) {
 	records := make(map[session.TaskType][]*TaskRecord)
-	decoder := json.NewDecoder(file)
+	pending := make(map[session.TaskType]bool)
+	decoder := json.NewDecoder(reader)
 	for {
 		var event struct {
 			Type      string             `json:"type"`
@@ -104,12 +116,20 @@ func Read(t testing.TB, path, key string) map[session.TaskType][]*TaskRecord {
 		if err := decoder.Decode(&event); err == io.EOF {
 			break
 		} else if err != nil {
-			t.Fatal(err)
+			return nil, err
 		}
 		if event.FilePath != key {
 			continue
 		}
 		if event.Type == "llm_request" {
+			tasks := records[event.TaskType]
+			if event.RequestNo < 1 || len(tasks) > 0 && event.RequestNo <= tasks[len(tasks)-1].RequestNo {
+				return nil, fmt.Errorf("duplicate or invalid request identity for %s", event.TaskType)
+			}
+			if pending[event.TaskType] {
+				return nil, fmt.Errorf("ambiguous interleaved requests for %s: responses have no request identity", event.TaskType)
+			}
+			pending[event.TaskType] = true
 			records[event.TaskType] = append(records[event.TaskType], &TaskRecord{Type: event.TaskType, RequestNo: event.RequestNo, RequestMessages: event.Messages})
 			continue
 		}
@@ -118,9 +138,15 @@ func Read(t testing.TB, path, key string) map[session.TaskType][]*TaskRecord {
 		}
 		tasks := records[event.TaskType]
 		if len(tasks) == 0 {
-			t.Fatalf("%s without request for %s", event.Type, event.TaskType)
+			return nil, fmt.Errorf("%s without request for %s", event.Type, event.TaskType)
 		}
 		record := tasks[len(tasks)-1]
+		if event.Type != "tool_call" {
+			if !pending[event.TaskType] {
+				return nil, fmt.Errorf("duplicate terminal event for %s", event.TaskType)
+			}
+			delete(pending, event.TaskType)
+		}
 		switch event.Type {
 		case "llm_response":
 			response := &ResponseRecord{Content: event.Content, Model: event.Model, Usage: &event.Usage, ReasoningContent: event.Reasoning}
@@ -134,7 +160,7 @@ func Read(t testing.TB, path, key string) map[session.TaskType][]*TaskRecord {
 			record.Duration = time.Duration(event.Duration) * time.Millisecond
 		case "llm_error":
 			if event.RequestNo != record.RequestNo {
-				t.Fatalf("error request identity=%d, want %d", event.RequestNo, record.RequestNo)
+				return nil, fmt.Errorf("error request identity=%d, want %d", event.RequestNo, record.RequestNo)
 			}
 			record.Error = event.Error
 			record.Duration = time.Duration(event.Duration) * time.Millisecond
@@ -142,5 +168,5 @@ func Read(t testing.TB, path, key string) map[session.TaskType][]*TaskRecord {
 			record.ToolResults = append(record.ToolResults, ToolResultRecord{ToolName: event.ToolName, Arguments: event.Arguments, Result: event.Result, OK: event.OK, Duration: time.Duration(event.Duration) * time.Millisecond})
 		}
 	}
-	return records
+	return records, nil
 }

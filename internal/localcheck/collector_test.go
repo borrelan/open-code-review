@@ -780,3 +780,33 @@ func TestRequireSourceChecks(t *testing.T) {
 		t.Fatal("missing check accepted")
 	}
 }
+
+func TestDiscoveryDocumentBounds(t *testing.T) {
+	for _, name := range []string{"package.json", "ruff.toml", ".ruff.toml", "pyproject.toml"} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			content := strings.Repeat(" ", maxDocumentBytes)
+			if name == "package.json" {
+				content = "{}" + content[2:]
+			}
+			fixtureWrite(t, root, name, content)
+			if _, err := discover(root); err != nil {
+				t.Fatalf("exact bound: %v", err)
+			}
+			fixtureWrite(t, root, name, content+" ")
+			if _, err := discover(root); err == nil || !strings.Contains(err.Error(), "64 KiB") {
+				t.Fatalf("oversize: %v", err)
+			}
+		})
+	}
+}
+
+func TestDiscoveryDocumentRegularAndReadErrors(t *testing.T) {
+	root := t.TempDir()
+	if _, err := readDiscoveryDocument(filepath.Join(root, "missing"), "tool configuration"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("lost OS error: %v", err)
+	}
+	if _, err := readDiscoveryDocument(root, "tool configuration"); err == nil || !strings.Contains(err.Error(), "regular file") {
+		t.Fatalf("accepted directory: %v", err)
+	}
+}
