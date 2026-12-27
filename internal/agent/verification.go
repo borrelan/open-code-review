@@ -142,13 +142,12 @@ func parseVerification(raw string, comments []model.LlmComment, files []model.Di
 			if decision != "unresolved" || question == "" {
 				return nil
 			}
-			// Some providers return the unresolved question as the entire
-			// explanation. It can never authorize a verified or disproven claim.
-			if _, provided := f["reason"]; !provided {
-				reason = question
-			} else if strings.TrimSpace(reason) != "" && !strings.Contains(reason, question) {
-				reason = strings.TrimSpace(reason) + " " + question
+			// The journal retains both fields in the original tool call.
+			// An unproven rationale must not be prefixed to a public question.
+			if _, provided := f["reason"]; provided && strings.TrimSpace(reason) == "" {
+				return nil
 			}
+			reason = question
 		}
 		if strings.TrimSpace(reason) == "" {
 			return nil
@@ -158,6 +157,9 @@ func parseVerification(raw string, comments []model.LlmComment, files []model.Di
 			if !groundedClaim(comments[i].Path, change, witness, files, sources) {
 				decision = "unresolved"
 				reason = fmt.Sprintf("Which changed line and reachable trigger support candidate %s at line %d? The supplied citation could not be confirmed.", id, comments[i].StartLine)
+			} else if name := unsupportedCall(comments[i].Content, change, witness); name != "" {
+				decision = "unresolved"
+				reason = fmt.Sprintf("Which implementation, test or contract supports the claimed behavior of %s at line %d?", name, comments[i].StartLine)
 			}
 		case "unresolved", "disproven":
 		default:
@@ -166,6 +168,35 @@ func parseVerification(raw string, comments []model.LlmComment, files []model.Di
 		decisions[i] = verificationDecision{decision, reason}
 	}
 	return decisions
+}
+
+// A citation about an argument cannot establish the behavior of a named
+// call. Lexical overlap is a necessary signal here, not a proof of semantics.
+func unsupportedCall(claim, change, witness string) string {
+	calls := callLike.FindAllStringSubmatch(change, -1)
+	if len(calls) == 0 {
+		return ""
+	}
+	claimed := make(map[string]bool)
+	for _, m := range callLike.FindAllStringSubmatch(claim, -1) {
+		claimed[strings.ToLower(m[1])] = true
+	}
+	cited := make(map[string]bool)
+	for line := range strings.SplitSeq(witness, "\n") {
+		if strings.TrimSpace(line) == strings.TrimSpace(change[1:]) {
+			continue
+		}
+		for _, name := range changedName.FindAllString(line, -1) {
+			cited[strings.ToLower(name)] = true
+		}
+	}
+	for _, m := range calls {
+		name := strings.ToLower(m[1])
+		if usefulSymbol(name) && claimed[name] && !cited[name] {
+			return m[1]
+		}
+	}
+	return ""
 }
 
 func groundedClaim(path, change, witness string, files []model.Diff, sources []string) bool {

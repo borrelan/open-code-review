@@ -198,7 +198,7 @@ func TestQuickVerificationRepairsIncompleteDecisionsAfterLookup(t *testing.T) {
 				}
 			})
 			out, _, err := runReviewCapturingBoth(t, repo, "json", "--quick")
-			if calls.Load() != 4 || strings.Contains(out, "Incomplete batch") || strings.Contains(out, "Lost state.") || (retry == "valid" && (err != nil || !strings.Contains(out, "Who owns reset?"))) || (retry == "partial" && !strings.Contains(out, "unverified candidates withheld")) {
+			if calls.Load() != 4 || strings.Contains(out, "Missing owner.") || strings.Contains(out, "Incomplete batch") || strings.Contains(out, "Lost state.") || (retry == "valid" && (err != nil || !strings.Contains(out, "Who owns reset?"))) || (retry == "partial" && !strings.Contains(out, "unverified candidates withheld")) {
 				t.Fatalf("%v calls=%d %.700s", err, calls.Load(), out)
 			}
 		})

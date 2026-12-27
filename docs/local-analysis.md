@@ -81,9 +81,12 @@ tools or project commands are available to the verifier.
 
 A verified comment needs an exact changed line in its own file and a matching
 source excerpt for the trigger. A caller may supply that excerpt in a different
-file. The model judges whether that evidence supports
-the claim. Disproven claims remain in the private session journal. Unresolved
-claims appear as `investigation_needed` questions. An invalid or unavailable
+file. For a named call in both the claim and changed line, OCR checks for
+the symbol in the independent excerpt using its lexical symbol matcher.
+The verifier still has to establish which contract applies and what it means.
+Disproven claims remain in the private session journal. Unresolved
+claims appear as `investigation_needed` questions. When a verifier supplies both
+a question and an explanation, only the question goes to the review. An invalid or unavailable
 decision leaves the group incomplete and withholds its proposals. Resume reuses
 completed decisions and questions only for matching input and policy, including
 the full comparison endpoints. A dependency-only commit invalidates reuse.

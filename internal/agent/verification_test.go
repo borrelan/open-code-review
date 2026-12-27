@@ -194,7 +194,7 @@ func TestVerificationSeparateQuestion(t *testing.T) {
 		return parseVerification(`{"decisions":[`+settled+","+row+`]}`, make([]model.LlmComment, 2), nil, nil)
 	}
 	got := parse(open)
-	if len(got) != 2 || got[0].Decision != "disproven" || got[1].Reason != "Consumer unavailable. Who owns this contract?" {
+	if len(got) != 2 || got[0].Decision != "disproven" || got[1].Reason != "Who owns this contract?" {
 		t.Fatal(got)
 	}
 	for _, variant := range []string{
@@ -232,6 +232,23 @@ func TestVerificationNullCitationsNeverAuthorizePublication(t *testing.T) {
 			if parseVerification(bad, []model.LlmComment{{Path: "x"}}, nil, nil) != nil {
 				t.Fatal(bad)
 			}
+		}
+	}
+}
+
+func TestVerificationNamedCallEvidence(t *testing.T) {
+	const change = "+bucket = width_bucket(value, thresholds)"
+	const claim = "width_bucket(value, thresholds) returns zero before the first threshold, so blindly subtracting one can underflow."
+	for _, tc := range []struct{ witness, want string }{
+		{"thresholds = [10,20]", "unresolved"},
+		{"legacy_width_bucket(1, thresholds)", "unresolved"},
+		{"bucket = width_bucket(value, thresholds)\nthresholds = [10,20]", "unresolved"},
+		{"assert WIDTH_BUCKET(1, thresholds) == 0", "verified"},
+	} {
+		raw := fmt.Sprintf(`{"decisions":[{"id":"c-0","decision":"verified","reason":"Check lower boundary","change":%q,"witness":%q}]}`, change, tc.witness)
+		rows := parseVerification(raw, []model.LlmComment{{Path: "x", Content: claim}}, []model.Diff{{NewPath: "x", Diff: "@@ -1 +1 @@\n" + change}}, []string{tc.witness})
+		if len(rows) != 1 || rows[0].Decision != tc.want {
+			t.Errorf("witness %q: %+v", tc.witness, rows)
 		}
 	}
 }
