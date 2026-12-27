@@ -79,8 +79,7 @@ func (p *CodeCommentProvider) Execute(_ context.Context, args map[string]any) (s
 // ParseCommentsWithPath is like ParseComments but uses defaultPath as a fallback
 // when individual comment objects omit the path field.
 //
-// repair is non-nil when `comments` arrived as a serialized string that only
-// parsed after the deterministic repair (see comment_args_repair.go). It reports a
+// repair records a wrapped single finding or a repaired serialized array. It reports a
 // schema violation, not a change to the findings: a repair is accepted only when
 // no recovered value looks cut short.
 func ParseCommentsWithPath(args map[string]any, defaultPath string) (comments []model.LlmComment, repair *CommentRepair, errMsg string) {
@@ -98,10 +97,35 @@ func ParseComments(args map[string]any) ([]model.LlmComment, string) {
 	return comments, errMsg
 }
 
+// Some models emit one tool call per finding, dropping only the array
+// envelope. Never infer its file from the group or override an explicit batch.
+func singleAnchoredComment(args map[string]any) bool {
+	for key, val := range args {
+		switch key {
+		case "path", "content", "existing_code", "suggestion_code", "category", "severity", "thinking":
+			if _, ok := val.(string); !ok {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	for _, key := range []string{"path", "content", "existing_code"} {
+		v, _ := args[key].(string)
+		if strings.TrimSpace(v) == "" {
+			return false
+		}
+	}
+	return true
+}
+
 func parseCommentsInner(args map[string]any, defaultPath string) ([]model.LlmComment, *CommentRepair, string) {
 	var rawComments []any
 	var repair *CommentRepair
-	if arr, ok := args["comments"].([]any); ok && len(arr) > 0 {
+	if singleAnchoredComment(args) {
+		rawComments = []any{args}
+		repair = &CommentRepair{single: true}
+	} else if arr, ok := args["comments"].([]any); ok && len(arr) > 0 {
 		rawComments = arr
 	} else if s, ok := args["comments"].(string); ok && s != "" {
 		if err := json.Unmarshal([]byte(s), &rawComments); err != nil {
