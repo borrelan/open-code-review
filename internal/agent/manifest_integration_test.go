@@ -656,6 +656,17 @@ func TestManifestScopedCommentsCannotSubstituteForAssessments(t *testing.T) {
 	}
 }
 
+func TestQuickResumeRefusesLostCheckpoints(t *testing.T) {
+	d := model.Diff{OldPath: "cached.go", NewPath: "cached.go", Diff: "+cached", Insertions: 1}
+	fp := reviewItemFingerprint(session.ReviewModeRange, d)
+	a := newManifestFlowAgent(t, []model.Diff{d}, &session.ResumeState{SessionID: "parent-run", ReviewMode: session.ReviewModeRange, DiffFrom: "main", DiffTo: "feature"})
+	a.args.Quick = true
+	seedParentManifest(t, a, fp)
+	if _, err := a.dispatchSubtasks(context.Background()); err == nil || !strings.Contains(err.Error(), "missing reusable checkpoints") {
+		t.Fatalf("expected refusal, got %v", err)
+	}
+}
+
 func TestManifestFlowResumeRecordsParentAndReusedItem(t *testing.T) {
 	diffs := []model.Diff{
 		{OldPath: "cached.go", NewPath: "cached.go", Diff: "+cached", Insertions: 1},

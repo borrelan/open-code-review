@@ -728,6 +728,17 @@ func (a *Agent) dispatchSubtasks(ctx context.Context) ([]model.LlmComment, error
 
 	a.indexSymbols(ctx)
 	toDispatch := a.applyResume(a.diffs)
+	// A quick retry must never silently regenerate work from a damaged journal.
+	if parent := a.args.Resume; a.args.Quick && parent != nil && parent.Manifest != nil {
+		coverage := parent.Manifest.Coverage
+		if a.resumeInfo.ReusedFiles != int64(len(coverage.Completed)+len(coverage.Reused)) {
+			const reason = "quick resume rejected: missing reusable checkpoints"
+			if b := a.session.Manifest(); b != nil {
+				_ = b.SetRunFailure(session.RunFailureInternal, reason)
+			}
+			return nil, errors.New(reason)
+		}
+	}
 
 	var nonDeleted []model.Diff
 	for _, d := range toDispatch {
