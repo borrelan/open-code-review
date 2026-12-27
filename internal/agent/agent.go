@@ -2253,7 +2253,8 @@ func (a *Agent) filterGroupRound(ctx context.Context, g FileGroup, from, baselin
 		messages = verification.preload(ctx, a, messages, candidateComments, limit)
 		tools = verification.tools
 	}
-	for attempt := range 2 {
+	requests := 2 // decision and at most one correction
+	for attempt := 0; attempt < requests; attempt++ {
 		if a.args.Quick && (ctx.Err() != nil || a.args.MaxTokensBudget > 0 && a.runner.TotalTokensUsed() >= a.args.MaxTokensBudget) {
 			return false
 		}
@@ -2301,6 +2302,7 @@ func (a *Agent) filterGroupRound(ctx context.Context, g FileGroup, from, baselin
 				}
 			}
 			if attempt == 0 && verification.readBatch(ctx, a, rec, resp, &messages, limit) {
+				requests++ // A source lookup is not a decision attempt.
 				tools = verification.tools[:1]
 				continue
 			}
@@ -2324,8 +2326,9 @@ func (a *Agent) filterGroupRound(ctx context.Context, g FileGroup, from, baselin
 					return true
 				}
 			}
-			if attempt == 0 {
-				messages = append(messages, llm.NewTextMessage("user", "Invalid verification batch. Call verify_findings once with every ID exactly once and a nonempty reason. No other calls."))
+			if attempt+1 < requests {
+				prompt := fmt.Sprintf("Invalid verification batch. Resubmit all %d decisions in one verify_findings call, every ID c-0 through c-%d exactly once with a nonempty reason. No other calls.", len(candidates), len(candidates)-1)
+				messages = append(messages, llm.NewTextMessage("user", prompt))
 				if limit <= 0 || countMessagesTokens(messages) <= limit {
 					tools = verification.tools[:1]
 					continue

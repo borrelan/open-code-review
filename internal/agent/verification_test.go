@@ -186,3 +186,52 @@ func TestVerificationCallerInAnotherDiff(t *testing.T) {
 		t.Fatal("a caller may be in another file, the changed line must belong to the finding")
 	}
 }
+
+func TestVerificationSeparateQuestion(t *testing.T) {
+	const settled = `{"id":"c-0","decision":"disproven","reason":"Fresh instance."}`
+	const open = `{"id":"c-1","decision":"unresolved","reason":"Consumer unavailable.","question":"Who owns this contract?"}`
+	parse := func(row string) []verificationDecision {
+		return parseVerification(`{"decisions":[`+settled+","+row+`]}`, make([]model.LlmComment, 2), nil, nil)
+	}
+	got := parse(open)
+	if len(got) != 2 || got[0].Decision != "disproven" || got[1].Reason != "Consumer unavailable. Who owns this contract?" {
+		t.Fatal(got)
+	}
+	for _, variant := range []string{
+		strings.Replace(open, `"reason":"Consumer unavailable.",`, "", 1),
+		strings.Replace(open, "Consumer unavailable.", "Who owns this contract?", 1),
+	} {
+		if result := parse(variant); len(result) != 2 || result[1].Decision != "unresolved" || result[1].Reason != "Who owns this contract?" {
+			t.Fatal(result)
+		}
+	}
+	for _, bad := range []string{
+		strings.Replace(open, "unresolved", "verified", 1),
+		strings.Replace(open, "unresolved", "disproven", 1),
+		strings.Replace(open, `"question":`, `"question":"duplicate","question":`, 1),
+		strings.Replace(open, `"question":`, `"unknown":`, 1),
+		strings.Replace(open, `"Who owns this contract?"`, "null", 1),
+		strings.Replace(open, `"Who owns this contract?"`, "42", 1),
+		strings.Replace(open, "Who owns this contract?", " ", 1),
+		strings.Replace(open, "Consumer unavailable.", " ", 1),
+	} {
+		if parse(bad) != nil {
+			t.Errorf("accepted %s", bad)
+		}
+	}
+}
+
+func TestVerificationNullCitationsNeverAuthorizePublication(t *testing.T) {
+	for _, tc := range []struct{ decision, want string }{{"verified", "unresolved"}, {"unresolved", "unresolved"}, {"disproven", "disproven"}} {
+		raw := fmt.Sprintf(`{"decisions":[{"id":"c-0","decision":"%s","reason":"Check trigger","witness":null,"change":null}]}`, tc.decision)
+		rows := parseVerification(raw, []model.LlmComment{{Path: "x"}}, nil, nil)
+		if len(rows) != 1 || rows[0].Decision != tc.want {
+			t.Fatalf("%s: %+v", tc.decision, rows)
+		}
+		for _, bad := range []string{strings.Replace(raw, `"Check trigger"`, "null", 1), strings.Replace(raw, `"witness":null`, `"witness":[]`, 1), strings.Replace(raw, `"change":null`, `"change":null,"change":"+line"`, 1)} {
+			if parseVerification(bad, []model.LlmComment{{Path: "x"}}, nil, nil) != nil {
+				t.Fatal(bad)
+			}
+		}
+	}
+}

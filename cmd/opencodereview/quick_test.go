@@ -166,3 +166,41 @@ func TestQuickVerificationUnavailableWithholdsProposals(t *testing.T) {
 		t.Fatalf("unsafe verifier failure %v %d %.700s %.300s", err, calls.Load(), out, stderr)
 	}
 }
+
+func TestQuickVerificationRepairsIncompleteDecisionsAfterLookup(t *testing.T) {
+	for _, retry := range []string{"valid", "partial"} {
+		t.Run(retry, func(t *testing.T) {
+			repo, _ := initRepoWithCommit(t, "base")
+			commitFile(t, repo, "scope.go", "package scope\nfunc Apply(){ reset() }\n", "change")
+			freshOCRHome(t)
+			var calls atomic.Int32
+			const partial = `{"decisions":[{"id":"c-0","decision":"unresolved","reason":"Incomplete batch"}]}`
+			startWorkspaceToolModel(t, func(w http.ResponseWriter, req llm.ChatRequest) {
+				switch calls.Add(1) {
+				case 1:
+					sendWorkspaceToolCalls(t, w, workspaceToolCall("r", "code_comment", `{"comments":[{"path":"scope.go","existing_code":"func Apply(){ reset() }","content":"Lost state.","severity":"medium","category":"bug"},{"path":"scope.go","existing_code":"func Apply(){ reset() }","content":"Called twice.","severity":"medium","category":"bug"}]}`), workspaceToolCall("done", "task_done", fixtureDoneArgs("scope.go")))
+				case 2:
+					sendWorkspaceToolCalls(t, w, workspaceToolCall("read", "file_read", `{"file_path":"scope.go","start_line":1,"end_line":2}`))
+				case 3:
+					sendWorkspaceToolCalls(t, w, workspaceToolCall("short", "verify_findings", partial))
+				case 4:
+					if len(req.Tools) != 1 || req.Tools[0].Function.Name != "verify_findings" || !strings.Contains(req.Messages[len(req.Messages)-1].ExtractText(), "2 decisions") || !strings.Contains(req.Messages[len(req.Messages)-2].ExtractText(), "package scope") {
+						t.Error("lost source evidence or correction contract")
+					}
+					batch := partial
+					if retry == "valid" {
+						batch = `{"decisions":[{"id":"c-0","decision":"unresolved","reason":"Missing owner.","question":"Who owns reset?"},{"id":"c-1","decision":"disproven","reason":"Single call."}]}`
+					}
+					sendWorkspaceToolCalls(t, w, workspaceToolCall("fix", "verify_findings", batch))
+				default:
+					t.Error("unbounded retry")
+					http.Error(w, "unexpected", 400)
+				}
+			})
+			out, _, err := runReviewCapturingBoth(t, repo, "json", "--quick")
+			if calls.Load() != 4 || strings.Contains(out, "Incomplete batch") || strings.Contains(out, "Lost state.") || (retry == "valid" && (err != nil || !strings.Contains(out, "Who owns reset?"))) || (retry == "partial" && !strings.Contains(out, "unverified candidates withheld")) {
+				t.Fatalf("%v calls=%d %.700s", err, calls.Load(), out)
+			}
+		})
+	}
+}

@@ -98,6 +98,7 @@ func newVerificationRound(reads []llm.ToolDef, total int) *verificationRound {
 					"id":       map[string]any{"type": "string", "enum": ids},
 					"decision": map[string]any{"type": "string", "enum": []string{"verified", "disproven", "unresolved"}},
 					"reason":   map[string]any{"type": "string", "minLength": 1, "description": "Brief deciding fact or unanswered material question."},
+					"question": map[string]any{"type": "string", "minLength": 1, "description": "Optional separate follow-up question for unresolved decisions only."},
 					"change":   map[string]any{"type": "string", "description": "Required for verified. One exact + or - line including its prefix from this file."},
 					"witness":  map[string]any{"type": "string", "description": "Required for verified. Quote a distinct source line or excerpt proving the trigger, without line numbers. Never repeat the changed line."},
 				}}}}}
@@ -119,16 +120,37 @@ func parseVerification(raw string, comments []model.LlmComment, files []model.Di
 	decisions := make([]verificationDecision, len(rows))
 	for _, row := range rows {
 		f := filterObject(string(row))
-		var id, decision, reason, change, witness string
-		dest := map[string]*string{"id": &id, "decision": &decision, "reason": &reason, "change": &change, "witness": &witness}
+		var id, decision, reason, change, witness, question string
+		dest := map[string]*string{"id": &id, "decision": &decision, "reason": &reason, "change": &change, "witness": &witness, "question": &question}
 		for k, v := range f {
+			// Null optional citations are absent. A verified decision still
+			// needs both nonempty citations to pass groundedClaim below.
+			if (k == "change" || k == "witness") && string(v) == "null" {
+				continue
+			}
 			target := dest[k]
 			if target == nil || string(v) == "null" || json.Unmarshal(v, target) != nil {
 				return nil
 			}
 		}
 		i, ok := filterIndex(id, len(rows))
-		if !ok || decisions[i].Decision != "" || strings.TrimSpace(reason) == "" {
+		if !ok || decisions[i].Decision != "" {
+			return nil
+		}
+		if _, present := f["question"]; present {
+			question = strings.TrimSpace(question)
+			if decision != "unresolved" || question == "" {
+				return nil
+			}
+			// Some providers return the unresolved question as the entire
+			// explanation. It can never authorize a verified or disproven claim.
+			if _, provided := f["reason"]; !provided {
+				reason = question
+			} else if strings.TrimSpace(reason) != "" && !strings.Contains(reason, question) {
+				reason = strings.TrimSpace(reason) + " " + question
+			}
+		}
+		if strings.TrimSpace(reason) == "" {
 			return nil
 		}
 		switch decision {
