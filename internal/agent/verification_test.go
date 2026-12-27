@@ -252,3 +252,27 @@ func TestVerificationNamedCallEvidence(t *testing.T) {
 		}
 	}
 }
+
+func TestVerificationRustMoveRequiresTypeEvidence(t *testing.T) {
+	const change = "+    value: *input.value,"
+	const claim = "Moving out of a shared reference raises E0507 because Token is not Copy."
+	for _, tc := range []struct{ claim, witness, want string }{
+		{claim, "value: &'a dep::Token", "unresolved"},
+		{"Token does not implement `Copy`; moving out fails.", "value: &Token", "unresolved"},
+		{"This moves a non-Copy Token from a borrow.", "value: &Token", "unresolved"},
+		{claim, "#[derive(Clone, Copy)]\nstruct Token(String);", "unresolved"},
+		{claim, "struct Other(String);", "unresolved"},
+		{claim, "struct Token(String);", "verified"},
+		{claim, "impl Drop for Token {", "verified"},
+		{claim, "struct Token(i32);", "unresolved"},
+		{claim, "// struct Token(String);", "unresolved"},
+		{claim, "struct Token(i32); struct Other(String);", "unresolved"},
+		{"The copied value bypasses the input guard.", "value: &Token", "verified"},
+	} {
+		raw := fmt.Sprintf(`{"decisions":[{"id":"c-0","decision":"verified","reason":"Inspect borrow","change":%q,"witness":%q}]}`, change, tc.witness)
+		rows := parseVerification(raw, []model.LlmComment{{Path: "x.rs", Content: tc.claim}}, []model.Diff{{NewPath: "x.rs", Diff: "@@ -1 +1 @@\n" + change}}, []string{tc.witness})
+		if len(rows) != 1 || rows[0].Decision != tc.want {
+			t.Errorf("%q %q: %+v", tc.claim, tc.witness, rows)
+		}
+	}
+}
