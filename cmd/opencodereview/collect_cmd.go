@@ -27,7 +27,9 @@ func addCollectionFlags(cmd *cobra.Command, opts *reviewOptions, review bool) {
 		cmd.Flags().BoolVar(&opts.collectEvidence, "collect", false, "run isolated local checks before any model request (commit or range reviews)")
 	}
 	cmd.Flags().StringVar(&opts.analysisImage, "analysis-image", "", "locally installed analysis container image; resolved to an immutable image ID, never pulled")
-	cmd.Flags().StringVar(&opts.checksProfile, "checks-profile", "", "repository-relative check profile read from the policy revision (default: .opencodereview/checks.json, then discovery)")
+	if !review {
+		cmd.Flags().StringVar(&opts.checksProfile, "checks-profile", "", "requires --allow-project-commands, repository-relative check profile read from the policy revision (default: .opencodereview/checks.json, then discovery)")
+	}
 	cmd.Flags().StringVar(&opts.policyRef, "policy-ref", "", "trusted project-policy revision (default: resolved comparison base; use the PR target branch for incremental reviews)")
 	cmd.Flags().StringVar(&opts.evidenceArtifacts, "evidence-artifacts", "", "directory for bounded analyzer reports and execution metadata")
 	cmd.Flags().StringVar(&opts.reuseEvidence, "reuse-evidence", "", "reuse completed head checks from matching CI or prior local evidence only when source, image and check configuration match")
@@ -107,10 +109,11 @@ func resolveEvidencePolicy(ctx context.Context, repo string, opts reviewOptions,
 func newCollectCommand() *cobra.Command {
 	var opts reviewOptions
 	opts.collectEvidence = true
+	var allowProjectCommands bool
 	cmd := &cobra.Command{
 		Use: "collect [flags]", Short: "Collect project checks into a revision-bound review snapshot without an LLM",
 		Long: "Run checks in a credential-free, network-isolated analysis container against immutable Git snapshots. " +
-			"Reuse project-owned check profiles and configuration, compare findings with the base, and retain failed or unavailable checks explicitly. " +
+			"Use fixed source-only analyzers by default, compare findings with the base, and retain failed or unavailable checks explicitly. " +
 			"The resulting evidence informs a model review; analyzer findings are not published as review comments.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -154,7 +157,7 @@ func newCollectCommand() *cobra.Command {
 			}
 			bundle, err := localcheck.Collect(ctx, localcheck.Options{
 				RepoDir: repo, BaseSHA: resolution.ResolvedBase, HeadSHA: resolution.ResolvedHead,
-				PolicySHA: policy, Image: opts.analysisImage, ProfilePath: opts.checksProfile,
+				AllowProjectCommands: allowProjectCommands, PolicySHA: policy, Image: opts.analysisImage, ProfilePath: opts.checksProfile,
 				ArtifactsDir: opts.evidenceArtifacts, Runner: runner, Existing: existing,
 			})
 			if err != nil {
@@ -166,6 +169,7 @@ func newCollectCommand() *cobra.Command {
 	addRepoFlag(cmd, &opts.repoDir)
 	addDiffFlags(cmd, &opts.from, &opts.to, &opts.commit)
 	addCollectionFlags(cmd, &opts, false)
+	cmd.Flags().BoolVar(&allowProjectCommands, "allow-project-commands", false, "allow execution of repository code in sandboxed standalone collection, including project profiles and discovered build tools")
 	addOutputPathFlag(cmd, &opts.outputPath)
 	return cmd
 }

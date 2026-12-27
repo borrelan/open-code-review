@@ -60,6 +60,7 @@ type reviewOptions struct {
 	maxGitProcs             int
 	maxTokens               int
 	maxTokensBudget         int
+	quick                   bool
 	effort                  string
 	plan                    bool
 	noFilter                bool
@@ -167,6 +168,9 @@ func executeReviewContext(ctx context.Context, opts reviewOptions) (retErr error
 		return err
 	}
 	cc.Template.MaxToolRequestTimes = resolveReviewMaxTools(cc.Template.MaxToolRequestTimes, opts.maxTools)
+	if opts.quick {
+		cc.Template.ApplyQuickScope()
+	}
 	if !opts.plan {
 		cc.Template.PlanTask = nil
 	}
@@ -229,6 +233,9 @@ func executeReviewContext(ctx context.Context, opts reviewOptions) (retErr error
 		return err
 	}
 	cc.Template.ApplyEffort(effort)
+	if opts.quick {
+		cc.Template.MaxReviewRounds = 1
+	}
 
 	llmIdentity := &jsonLLMIdentity{
 		Provider: rt.Provider,
@@ -258,15 +265,21 @@ func executeReviewContext(ctx context.Context, opts reviewOptions) (retErr error
 	if err != nil {
 		return err
 	}
-	tools := buildToolRegistryWithCodeAccess(rt.Collector, codeTools.reader, codeTools.access)
-	if bundle := opts.evidenceBundle(); bundle != nil {
-		tools.Register(&tool.EvidenceReadProvider{Bundle: bundle})
+	var tools *tool.Registry
+	if opts.quick {
+		tools = tool.NewRegistry()
+		tools.Register(&tool.CodeCommentProvider{Collector: rt.Collector})
+	} else {
+		tools = buildToolRegistryWithCodeAccess(rt.Collector, codeTools.reader, codeTools.access)
+		if bundle := opts.evidenceBundle(); bundle != nil {
+			tools.Register(&tool.EvidenceReadProvider{Bundle: bundle})
+		}
 	}
 
 	var mcpClients []*mcp.Client
-	if snapshot == nil {
+	if snapshot == nil && !opts.quick {
 		mcpClients = initMCPClients(ctx, rt.AppCfg, tools, cc.RepoDir, Version)
-	} else if rt.AppCfg != nil && len(rt.AppCfg.MCPServers) != 0 {
+	} else if !opts.quick && rt.AppCfg != nil && len(rt.AppCfg.MCPServers) != 0 {
 		fmt.Fprintln(os.Stderr, "[ocr] MCP tools are unavailable for workspace snapshots: their reads cannot be pinned to the captured revision.")
 	}
 	defer closeReviewMCPClients(mcpClients)
@@ -485,6 +498,7 @@ func loadReviewResumeState(repoDir string, opts reviewOptions) (*session.ResumeS
 // including runs where no analyzer bundle is available.
 func reviewInputArgs(cc *commonContext, opts reviewOptions, setup *reviewCodeTools) agent.Args {
 	args := agent.Args{
+		Quick:         opts.quick,
 		ScopedGroups:  true,
 		SkipFilter:    opts.noFilter,
 		RepoDir:       cc.RepoDir,

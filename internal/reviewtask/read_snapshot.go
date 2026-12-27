@@ -27,11 +27,12 @@ type readObservation struct {
 // ReadSnapshot belongs to one immutable group. Capture and rendering happen
 // sequentially, between that group's tool calls and review rounds.
 type ReadSnapshot struct {
-	maxBytes int
-	entries  []readObservation
-	omitted  int
-	observed bool
-	prior    string
+	maxBytes  int
+	entries   []readObservation
+	omitted   int
+	observed  bool
+	questions []struct{ path, text string }
+	prior     string
 }
 
 func NewReadSnapshot(maxBytes int) *ReadSnapshot { return &ReadSnapshot{maxBytes: maxBytes} }
@@ -87,6 +88,10 @@ func (r *Runner) RunMainTaskWithReads(ctx context.Context, messages []llm.Messag
 	completed, stop, err := r.RunMainTask(context.WithValue(ctx, readSnapshotKey{}, reads), messages, taskKey)
 	if reads != nil && (!completed || err != nil) {
 		reads.prior = accepted
+	} else if reads != nil && r.deps.Quick {
+		for _, q := range reads.questions {
+			r.RecordWarning("investigation_needed", q.path, q.text)
+		}
 	}
 	return completed, stop, err
 }
@@ -196,6 +201,15 @@ func readReceipt(result string) string {
 func (s *ReadSnapshot) rememberAssessments(items any) {
 	if s == nil {
 		return
+	}
+	s.questions = nil
+	entries, _ := items.([]any)
+	for _, item := range entries {
+		entry, _ := item.(map[string]any)
+		path, _ := entry["path"].(string)
+		if q, ok := entry["question"].(string); ok && path != "" {
+			s.questions = append(s.questions, struct{ path, text string }{path, q})
+		}
 	}
 	s.prior = ""
 	if raw, err := json.Marshal(items); err == nil && len(raw) <= s.maxBytes {

@@ -22,6 +22,7 @@ import (
 )
 
 type Options struct {
+	AllowProjectCommands                                                   bool
 	RepoDir, BaseSHA, HeadSHA, PolicySHA, Image, ProfilePath, ArtifactsDir string
 	Runner                                                                 *gitcmd.Runner
 	Existing                                                               *evidence.Bundle
@@ -38,6 +39,9 @@ func Collect(ctx context.Context, opts Options) (bundle *evidence.Bundle, retErr
 	}
 	if opts.PolicySHA == "" {
 		opts.PolicySHA = opts.BaseSHA
+	}
+	if opts.ProfilePath != "" && !opts.AllowProjectCommands {
+		return nil, errors.New("explicit profile requires permission for project commands")
 	}
 	if opts.ProfilePath != "" && !safePath(opts.ProfilePath) {
 		return nil, errors.New("profile path must be a safe policy-tree-relative path")
@@ -147,7 +151,7 @@ func loadPolicy(ctx context.Context, r *gitcmd.Runner, opts Options, policy, hea
 	var profile Profile
 	var raw []byte
 	var docs []evidence.Document
-	if policy != nil {
+	if opts.AllowProjectCommands && policy != nil {
 		p := opts.ProfilePath
 		if p == "" {
 			p = DefaultProfilePath
@@ -174,7 +178,11 @@ func loadPolicy(ctx context.Context, r *gitcmd.Runner, opts Options, policy, hea
 			source = policy
 		}
 		var err error
-		profile, err = discover(source.Dir)
+		if opts.AllowProjectCommands {
+			profile, err = discover(source.Dir)
+		} else {
+			profile = sourceOnlyProfile(sourceLanguages(head.Files))
+		}
 		if err != nil {
 			return profile, nil, nil, err
 		}
@@ -186,6 +194,9 @@ func loadPolicy(ctx context.Context, r *gitcmd.Runner, opts Options, policy, hea
 		if err != nil {
 			return profile, nil, nil, err
 		}
+	}
+	for i := range profile.Checks {
+		profile.Checks[i].projectCommand = opts.AllowProjectCommands
 	}
 	if policy != nil {
 		paths := append([]string{"AGENTS.md", "CONTRIBUTING.md", "docs/architecture.md"}, profile.ContextFiles...)
@@ -221,7 +232,7 @@ func configuration(source *snapshot, profile []byte, spec CheckSpec, image strin
 		DefaultConfigSHA256     string
 		Spec                    CheckSpec
 		Inputs                  []input
-	}{Image: image, CollectorArtifactSHA256: collector.artifactSHA256, ProfileSHA256: digest(profile), SandboxSHA256: digest([]byte(sandboxWrapper)), Spec: spec}
+	}{Image: image, CollectorArtifactSHA256: collector.artifactSHA256, ProfileSHA256: digest(profile), SandboxSHA256: digest([]byte(spec.sandbox())), Spec: spec}
 	if len(spec.Command) > 0 && spec.Command[0] == "qlty" {
 		if _, ok := source.Files[".qlty/qlty.toml"]; !ok {
 			identity.DefaultConfigSHA256 = digest([]byte(defaultQLTYConfig))
@@ -265,7 +276,7 @@ func collectCheck(ctx context.Context, d *dockerControl, opts Options, source *s
 	if result.ExitCode == 126 || result.ExitCode == 127 {
 		status = "unavailable"
 	}
-	summary := fmt.Sprintf("exit=%d; exported=%d files; omitted=%d files; offline sandbox: memory=512MiB pids=128 cpus=2 timeout=%ds", result.ExitCode, len(source.Files), source.Omitted, spec.TimeoutSeconds)
+	summary := fmt.Sprintf("exit=%d; exported=%d files; omitted=%d files; offline sandbox: memory=%dMiB pids=128 cpus=2 timeout=%ds", result.ExitCode, len(source.Files), source.Omitted, spec.memoryMiB(), spec.TimeoutSeconds)
 	summary += "; tool-native exclusions and supported languages still apply; coverage is not measured"
 	if result.Overflow {
 		summary += "; report exceeded 8MiB"

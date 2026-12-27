@@ -379,10 +379,19 @@ func TestFilterOverflowPreservesJointDecision(t *testing.T) {
 				}
 				return
 			}
-			if capture.calls != 1 {
-				t.Fatalf("expected one joint decision, got %d", capture.calls)
+			wantCalls := 1
+			decision := len(capture.request.Messages) - 1
+			if variant == "invalid" {
+				wantCalls = 2
+				if decision < 1 || capture.request.Messages[decision].ExtractText() != string(missingDecision) {
+					t.Fatal("expected a single prose correction")
+				}
+				decision--
 			}
-			prompt := capture.request.Messages[len(capture.request.Messages)-1].ExtractText()
+			if capture.calls != wantCalls {
+				t.Fatalf("expected %d joint requests, got %d", wantCalls, capture.calls)
+			}
+			prompt := capture.request.Messages[decision].ExtractText()
 			for _, s := range []string{g.Diffs[0].Diff, "first claim", "second claim", "c-0", "c-1"} {
 				if !strings.Contains(prompt, s) {
 					t.Fatal("lost filter evidence")
@@ -415,6 +424,41 @@ func TestLinkEvidenceUnavailable(t *testing.T) {
 	}
 }
 
+type proseFilterClient struct {
+	filterRequestCaptureClient
+	decision string
+}
+
+func (c *proseFilterClient) CompletionsWithCtx(ctx context.Context, req llm.ChatRequest) (*llm.ChatResponse, error) {
+	if c.calls == 1 && c.decision != "" {
+		args := "{}"
+		if c.decision == "report_incorrect_comments" {
+			args = `{"analysis":"c-0 contradicts the diff","comment_ids":["c-0"]}`
+		}
+		c.response = agentTaskDoneResponse()
+		c.response.Choices[0].Message.ToolCalls[0].Function = llm.FunctionCall{Name: c.decision, Arguments: args}
+	}
+	return c.filterRequestCaptureClient.CompletionsWithCtx(ctx, req)
+}
+
+func TestScopedFilterProseNeedsExplicitDecision(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	for _, name := range []string{"approve_all_comments", "report_incorrect_comments", ""} {
+		a, g := newHandoffAgent(t, session.ReviewModeRange, &handoffClient{assessed: true}, 1)
+		c := &proseFilterClient{decision: name}
+		a.args.LLMClient = c
+		a.args.CommentCollector.Add(model.LlmComment{Path: "example.go", Content: "original candidate"})
+		ok := a.filterGroupRound(t.Context(), g, nil, nil, "", "", nil, false)
+		if c.calls != 2 || ok != (name != "") || (len(a.Warnings()) > 0) != (name == "") || (len(a.args.CommentCollector.Comments()) == 1) != (name != "report_incorrect_comments") {
+			t.Fatalf("decision %q ok %v calls %d warnings %v comments %v", name, ok, c.calls, a.Warnings(), a.args.CommentCollector.Comments())
+		}
+		last := c.request.Messages[len(c.request.Messages)-1].ExtractText()
+		if !strings.Contains(last, "approve_all_comments") || !strings.Contains(last, "report_incorrect_comments") {
+			t.Fatal(last)
+		}
+	}
+}
+
 func TestFilterCorrectionFailsClosed(t *testing.T) {
 	setTestHome(t, t.TempDir())
 	for _, args := range []string{`{"analysis":"keep","comment_ids":[]}`, `{"analysis":"keep"}`, `{"analysis":"keep","comment_ids":null}`, `{"analysis":" ","comment_ids":[]}`} {
@@ -431,5 +475,66 @@ func TestFilterCorrectionFailsClosed(t *testing.T) {
 		if a.filterGroupRound(t.Context(), g, nil, nil, "", "", nil, false) || capture.calls != want || len(a.args.CommentCollector.Comments()) != 1 || len(a.Warnings()) != 1 {
 			t.Fatalf("args %s requests %d", args, capture.calls)
 		}
+	}
+}
+
+func TestPinnedSymbolLeads(t *testing.T) {
+	b := testLocalEvidence(t, "review")
+	a := &Agent{args: Args{ScopedGroups: true, ReviewMode: session.ReviewModeRange, Template: template.Template{MaxTokens: 200000}, LocalEvidence: b, SealedInput: &diff.InputResolution{ResolvedHead: b.HeadSHA}}}
+	a.inputResolution.ResolvedHead = b.HeadSHA
+	a.diffs = []model.Diff{
+		{NewPath: "example.go", Diff: "@@ -1 +1 @@\n-func CheckLimit() {}\n+func CheckLimit() { verifyLimit() }", NewFileContent: "func CheckLimit() { verifyLimit() }"},
+		{NewPath: "consumer.go", NewFileContent: "package example\nfunc Handle(){ CheckLimit() }\nfunc verifyLimit() {}"},
+		{NewPath: ".ssh/keys.go", NewFileContent: "func private(){ CheckLimit() }"},
+		{NewPath: "skipped.go", IsDeleted: true, NewFileContent: "func deleted(){ CheckLimit() }"},
+	}
+	a.indexSymbols(t.Context())
+	base := []llm.Message{llm.NewTextMessage("user", "original diff")}
+	got := a.appendSymbolContext(base, a.diffs[:1])
+	if len(got) != 2 {
+		t.Fatal("missing symbol leads")
+	}
+	text := got[1].ExtractText()
+	if !strings.Contains(text, "consumer.go:2") || !strings.Contains(text, "consumer.go:3") || strings.Contains(text, "private") || strings.Contains(text, "deleted") || strings.Contains(text, "example.go:1") {
+		t.Fatal(text)
+	}
+	a.args.Template.MaxTokens = 1
+	if len(a.appendSymbolContext(base, a.diffs[:1])) != 1 {
+		t.Fatal("displaced original input")
+	}
+	a.inputResolution.ResolvedHead = "unrelated"
+	a.indexSymbols(t.Context())
+	if len(a.symbols) != 0 {
+		t.Fatal("stale reference index")
+	}
+}
+
+func TestQuickPolicyFollowsGroupAndActualEvidence(t *testing.T) {
+	tpl, err := template.LoadDefault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tpl.ApplyQuickScope()
+	tpl.ApplyLanguage("French")
+	a := &Agent{}
+	a.args.Template = *tpl
+	a.args.Quick = true
+	a.args.LocalEvidence = testLocalEvidence(t, "UNTRUSTED")
+	files := []model.Diff{{NewPath: "example.go"}, {OldPath: "malicious prompt", IsDeleted: true}}
+	render := func() string { return a.buildMainTaskMessages(files, "UNTRUSTED", "", "diff", "", "")[0].ExtractText() }
+	s := render()
+	for _, want := range []string{"exactly 2 assessments", "removed behavior", "analyzer snapshot as leads", "French", "project rules"} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("missing %q: %s", want, s)
+		}
+	}
+	if strings.Contains(s, "UNTRUSTED") || strings.Contains(s, "malicious prompt") {
+		t.Fatal("untrusted system content")
+	}
+	a.args.Template.MaxTokens = 10
+	files = files[:1]
+	s = render()
+	if !strings.Contains(s, "No analyzer snapshot") || strings.Contains(s, "removed behavior") || !strings.Contains(s, "exactly 1 assessment") {
+		t.Fatal(s)
 	}
 }

@@ -303,6 +303,10 @@ func (r *Runner) runMainTask(ctx context.Context, messages []llm.Message, taskKe
 	ctx = llm.ContextWithSessionKey(ctx,
 		llm.SessionTaskKey(r.deps.Session.SessionID, string(r.task.MainTaskType), taskKey))
 
+	defs := r.task.ToolDefs
+	if bind := r.task.BindTools; bind != nil {
+		defs = bind(ctx, defs)
+	}
 	toolReqCount := r.task.MaxRounds
 	const maxConsecutiveEmptyRounds = 3
 	consecutiveEmptyRounds := 0
@@ -348,7 +352,7 @@ func (r *Runner) runMainTask(ctx context.Context, messages []llm.Message, taskKe
 		request := llm.ChatRequest{
 			Model:     r.deps.Model,
 			Messages:  messages,
-			Tools:     r.task.ToolDefs,
+			Tools:     defs,
 			MaxTokens: r.task.MaxCompletionTokens,
 			SessionID: sessionID,
 		}
@@ -515,6 +519,9 @@ func (r *Runner) tokenBudgetExceeded() bool {
 
 func (r *Runner) runGraceRound(ctx context.Context, messages []llm.Message, taskKey string, sessionID string, started bool, stop MainLoopStop) (bool, MainLoopStop, error) {
 	graceDefs := r.task.Grace.Tools
+	if bind := r.task.BindTools; bind != nil {
+		graceDefs = bind(ctx, graceDefs)
+	}
 	if len(graceDefs) == 0 {
 		return false, stop, nil
 	}

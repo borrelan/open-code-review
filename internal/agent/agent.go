@@ -55,6 +55,7 @@ func NewCommentWorkerPool(workerCount int) *CommentWorkerPool {
 
 // Args holds all dependencies and configuration needed to run a review session.
 type Args struct {
+	Quick           bool
 	ScopedGroups    bool
 	AnalysisEnabled bool
 	// RepoDir is the root of the git repository.
@@ -186,6 +187,7 @@ type RuntimeConfig struct {
 
 // Agent coordinates diff-based review groups and delegates tool use to llmloop.Runner.
 type Agent struct {
+	symbols            map[string][]symbolLine
 	args               Args
 	diffs              []model.Diff // parsed diffs
 	providerExclusions []fileDecision
@@ -245,6 +247,7 @@ func New(args Args) *Agent {
 	// model.Diff records lazily (a.diffs is only populated by loadDiffs,
 	// after New returns).
 	a.runner = reviewtask.NewRunner(reviewtask.Deps{
+		Quick:             args.Quick,
 		ScopedGroups:      args.ScopedGroups,
 		LLMClient:         args.LLMClient,
 		Model:             args.Model,
@@ -292,6 +295,9 @@ func (a *Agent) Run(ctx context.Context) ([]model.LlmComment, error) {
 	// Each task conversation (plan, per-group main loop, compression, ...) refines it with llm.SessionTaskKey where it starts,
 	// so affinity keys stay per-conversation, the granularity provider prompt caches actually reuse prefixes at.
 	ctx = llm.ContextWithSessionKey(ctx, a.SessionID())
+	if a.args.Quick {
+		a.recordWarning("quick_review", "", "Quick review covers supplied changes and prepared evidence only. Open questions require an optional deep review.")
+	}
 
 	// Keep later review work under the incoming parent, not the short-lived parse span.
 	parseCtx, diffSpan := telemetry.StartSpan(ctx, "diff.parse")
@@ -710,6 +716,9 @@ func (a *Agent) dispatchSubtasks(ctx context.Context) ([]model.LlmComment, error
 		}
 	}
 
+	if !a.args.Quick {
+		a.indexSymbols(ctx)
+	}
 	toDispatch := a.applyResume(a.diffs)
 
 	var nonDeleted []model.Diff
@@ -721,7 +730,7 @@ func (a *Agent) dispatchSubtasks(ctx context.Context) ([]model.LlmComment, error
 
 	groupResult := groupDiffs(ctx, nonDeleted, a.args.LLMClient, a.args.Model,
 		a.args.Template, llmloop.PromptTokenLimit(a.args.Template.MaxTokens),
-		&groupingSessionOpts{session: a.session, provider: a.args.Provider, model: a.args.Model,
+		&groupingSessionOpts{quick: a.args.Quick, session: a.session, provider: a.args.Provider, model: a.args.Model,
 			localEvidence: a.args.LocalEvidence,
 			promptFits:    func(files []model.Diff) bool { return ctx.Err() != nil || a.groupPromptFits(files) },
 		})
@@ -1460,6 +1469,12 @@ func (a *Agent) buildMainTaskMessages(files []model.Diff, rule, changeFiles, dif
 	messages := make([]llm.Message, 0, len(rawMsgs))
 	for _, m := range rawMsgs {
 		content := m.Content
+		if a.args.Quick && m.Role == "system" {
+			// Interpolate only trusted state. Paths and policy bodies remain user data.
+			content = strings.ReplaceAll(content, "{{quick_decision}}", quickDecision(files, rule != "", a.args.LocalEvidence != nil))
+			messages = append(messages, llm.NewTextMessage(m.Role, content))
+			continue
+		}
 		if planResult == "" {
 			content = stripEmptyPlanBlock(content)
 		}
@@ -1468,7 +1483,41 @@ func (a *Agent) buildMainTaskMessages(files []model.Diff, rule, changeFiles, dif
 		}
 		messages = append(messages, llm.NewTextMessage(m.Role, replacer.Replace(content)))
 	}
-	return a.appendLocalEvidence(messages, files)
+	fitted := a.appendLocalEvidence(messages, files)
+	if a.args.Quick && a.args.LocalEvidence != nil && len(fitted) == len(messages) {
+		// The full diff took priority. Do not advertise evidence that was omitted.
+		for i, m := range rawMsgs {
+			if m.Role == "system" {
+				fitted[i] = llm.NewTextMessage(m.Role, strings.ReplaceAll(m.Content, "{{quick_decision}}", quickDecision(files, rule != "", false)))
+			}
+		}
+	}
+	return fitted
+}
+
+func quickDecision(files []model.Diff, rules, evidence bool) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Review all changed hunks in <review_files>. Return exactly %d assessment", len(files))
+	if len(files) != 1 {
+		b.WriteString("s")
+	}
+	b.WriteString(", one per selected path in diff order. State the checked behavior and consequence in one short sentence each. Never claim execution.")
+	if rules {
+		b.WriteString(" Apply relevant project rules before generic preferences.")
+	}
+	if evidence {
+		b.WriteString(" Use the analyzer snapshot as leads. Verify the trigger and consequence in the supplied changes. Never repeat scanner output as a finding.")
+	} else {
+		b.WriteString(" No analyzer snapshot is supplied.")
+	}
+	if len(files) > 1 {
+		b.WriteString(" Check interactions and inconsistent changes across the group.")
+	}
+	if slices.ContainsFunc(files, func(d model.Diff) bool { return d.IsDeleted || d.IsRenamed }) {
+		b.WriteString(" Trace removed behavior and renamed references within the group.")
+	}
+	fmt.Fprintf(&b, " Check failure paths, contracts, and whether changed tests would detect the defect. In one response send optional code_comment for supported defects introduced or exposed here, then task_done with state DONE and all assessments. Quote exact existing_code from that path's hunk. Give trigger, impact and smallest fix. Zero findings is valid. For unresolved material risk, add one short question (at most %d characters) to that assessment naming missing evidence and consequence. Otherwise omit question. Use FAILED for incomplete coverage. Tools only.", reviewtask.MaxQuestionChars)
+	return b.String()
 }
 
 // Re-render after every split: both the merged rules and the other-file list
@@ -1606,7 +1655,7 @@ func (a *Agent) executeGroupSubtask(ctx context.Context, g FileGroup) (bool, *su
 	parent := a.args.Resume
 	retry := pinned && a.runner.RequiresAssessments() && parent != nil && parent.Manifest != nil &&
 		parent.Manifest.Input.ResolvedHead == sealed.ResolvedHead && parent.Manifest.Input.ResolvedBase == sealed.ResolvedBase
-	if pinned && (retry || maxRounds > 1 || (!a.args.SkipFilter && a.args.Template.ReviewFilterTask != nil)) {
+	if pinned && (a.args.Quick || retry || maxRounds > 1 || (!a.args.SkipFilter && a.args.Template.ReviewFilterTask != nil)) {
 		reads = reviewtask.NewReadSnapshot(localEvidencePromptBytes)
 	}
 
@@ -1672,8 +1721,15 @@ func (a *Agent) executeGroupSubtask(ctx context.Context, g FileGroup) (bool, *su
 			messages = a.appendGroupReads(messages, reads.RoundContext, groupKey)
 			tokens = llmloop.CountMessagesTokens(messages)
 		}
-		enriched := a.appendSelectedContext(messages, g.Diffs)
-		if enriched = a.appendLinkEvidence(enriched, links); len(enriched) > len(messages) {
+		enriched := messages
+		if !a.args.Quick {
+			enriched = a.appendSelectedContext(messages, g.Diffs)
+		}
+		enriched = a.appendLinkEvidence(enriched, links)
+		if !a.args.Quick {
+			enriched = a.appendSymbolContext(enriched, g.Diffs)
+		}
+		if len(enriched) > len(messages) {
 			messages = enriched
 			tokens = llmloop.CountMessagesTokens(messages)
 		}
@@ -2090,6 +2146,7 @@ func (a *Agent) filterGroupRound(ctx context.Context, g FileGroup, from, baselin
 	fullDiff := buildConcatenatedDiffs(g.Diffs)
 	render := func() []llm.Message {
 		replacer := strings.NewReplacer(
+			"{{candidate_count}}", strconv.Itoa(len(candidateComments)),
 			"{{path}}", groupKey,
 			"{{diff}}", fullDiff,
 			"{{comments}}", buildGroupFilterCommentsJSON(candidateComments),
@@ -2406,6 +2463,9 @@ func parseFilterDecision(calls []llm.ToolCall, text string, total int, scoped bo
 	}
 	var ids []string
 	if json.Unmarshal([]byte(llmloop.StripMarkdownFences(text)), &ids) != nil || ids == nil {
+		if scoped && len(calls) == 0 {
+			return nil, missingDecision
+		}
 		return nil, ""
 	}
 	indices = make(map[int]struct{})

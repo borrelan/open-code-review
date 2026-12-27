@@ -14,14 +14,19 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	allowedext "github.com/alibaba/open-code-review/internal/config/allowlist"
 )
 
 const (
-	gitGrepMaxCount      = 100
-	gitGrepTimeout       = 10 * time.Second
-	maxLiteralQueryBytes = 256
-	maxSearchRowBytes    = 512
-	SearchExcerptHint    = "Some rows show only a window around the first match. Narrow the search scope or read the numbered lines for context."
+	gitGrepMaxCount       = 100
+	gitGrepTimeout        = 10 * time.Second
+	maxLiteralQueryBytes  = 256
+	maxSearchRowBytes     = 512
+	maxSearchContextHits  = 3
+	searchContextRadius   = 6
+	maxSearchContextBytes = 4096
+	SearchExcerptHint     = "Some rows show only a window around the first match. Narrow the search scope or read the numbered lines for context."
 )
 
 // CodeSearchProvider performs text search across the repository using git grep.
@@ -262,6 +267,9 @@ func (p *CodeSearchProvider) gitGrep(ctx context.Context, searchText string, cas
 			continue
 		}
 		fname := parts[offset]
+		if allowedext.IsProtectedSourcePath(fname) {
+			continue
+		}
 		ln, parseErr := strconv.Atoi(parts[offset+1])
 		if parseErr != nil {
 			continue
@@ -316,8 +324,80 @@ func (p *CodeSearchProvider) gitGrep(ctx context.Context, searchText string, cas
 	if err != nil && errStr != "" {
 		sb.WriteString(fmt.Sprintf("Warning: %s\n", strings.TrimSpace(errStr)))
 	}
+	if err == nil && matchCount > 0 && matchCount <= maxSearchContextHits &&
+		p.FileReader.Ref != "" && (p.FileReader.Mode == ModeCommit || p.FileReader.Mode == ModeRange) {
+		remaining := maxSearchContextBytes
+		for _, path := range fileOrder {
+			var rows []int
+			for _, hit := range fileMatches[path] {
+				rows = append(rows, hit.lineNum)
+			}
+			contextText, contextErr := p.searchContext(ctx, path, rows, remaining)
+			if contextErr != nil {
+				return "", contextErr
+			}
+			sb.WriteString(contextText)
+			remaining -= len(contextText)
+		}
+	}
 
 	return sb.String(), nil
+}
+
+func (p *CodeSearchProvider) searchContext(ctx context.Context, path string, hits []int, budget int) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	header := "Context (not matches): " + path + "\n"
+	if len(header)+3 > budget {
+		return "", nil
+	}
+	slices.Sort(hits)
+	hits = slices.Compact(hits)
+	type lineWindow struct{ start, end int }
+	var windows []lineWindow
+	for _, row := range hits {
+		start, end := max(1, row-searchContextRadius), row+searchContextRadius
+		if len(windows) > 0 && start <= windows[len(windows)-1].end+1 {
+			windows[len(windows)-1].end = end
+		} else {
+			windows = append(windows, lineWindow{start, end})
+		}
+	}
+	var supplement strings.Builder
+	for _, window := range windows {
+		lines, _, err := p.FileReader.ReadLines(ctx, path, window.start, window.end-window.start+1)
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		if err != nil {
+			continue
+		}
+		for index, line := range lines {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+			number := window.start + index
+			if slices.Contains(hits, number) || !utf8.ValidString(line) {
+				continue
+			}
+			prefix := strconv.Itoa(number) + "~"
+			overhead := len(prefix) + 1
+			if supplement.Len() == 0 {
+				overhead += len(header)
+			}
+			if len(line) > budget-supplement.Len()-overhead {
+				continue
+			}
+			if supplement.Len() == 0 {
+				supplement.WriteString(header)
+			}
+			supplement.WriteString(prefix)
+			supplement.WriteString(line)
+			supplement.WriteByte('\n')
+		}
+	}
+	return supplement.String(), nil
 }
 
 func searchSnippet(line, query string, first int, usePerlRegexp bool, window int) string {

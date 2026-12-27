@@ -87,6 +87,7 @@ type groupDiffsResult struct {
 // When non-nil, callGroupingLLM writes an LLM request/response record into the
 // session history so the grouping call is visible in retry reports and viewers.
 type groupingSessionOpts struct {
+	quick         bool
 	localEvidence *evidence.Bundle
 	promptFits    func([]model.Diff) bool
 	session       *session.SessionHistory
@@ -112,11 +113,12 @@ func groupDiffs(ctx context.Context, diffs []model.Diff, client llm.LLMClient, m
 	if analysis == nil || ctx.Err() != nil {
 		return groupDiffsResult{groups: toSingleFileGroups(diffs)}
 	}
+	analysis.quick = sessOpts != nil && sessOpts.quick
 	local, certain := analysis.localGroups(tpl, totalChanged)
 	if sessOpts != nil && tokenLimit > 0 {
 		analysis.promptFits = sessOpts.promptFits
 	}
-	ask := !certain && client != nil && tpl.GroupingTask != nil && len(tpl.GroupingTask.Messages) > 0
+	ask := !analysis.quick && !certain && client != nil && tpl.GroupingTask != nil && len(tpl.GroupingTask.Messages) > 0
 	candidates := 0
 	if ask {
 		candidates = len(diffs)

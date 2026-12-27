@@ -54,6 +54,8 @@ type GracePolicy struct {
 }
 
 type Task struct {
+	// BindTools specializes a request without changing definitions shared by concurrent groups.
+	BindTools            func(context.Context, []llm.ToolDef) []llm.ToolDef
 	MainTaskType         session.TaskType
 	ToolDefs             []llm.ToolDef
 	ExecuteTool          ToolExecutor

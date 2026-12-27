@@ -15,6 +15,7 @@ import (
 )
 
 type Deps struct {
+	Quick             bool
 	ScopedGroups      bool
 	LLMClient         llm.LLMClient
 	Model             string
@@ -71,7 +72,7 @@ type Runner struct {
 }
 
 func NewRunner(deps Deps) *Runner {
-	defs, assessmentsEnabled := assessmentToolDefs(deps.MainToolDefs, deps.ScopedGroups)
+	defs, assessmentsEnabled := assessmentToolDefs(deps.MainToolDefs, deps.ScopedGroups, deps.Quick)
 	deps.MainToolDefs = defs
 	finalInstructions := "Your review budget is exhausted. This is your FINAL round. You may ONLY:\n" +
 		"- Call code_comment to submit any findings you have identified but not yet reported.\n" +
@@ -88,6 +89,17 @@ func NewRunner(deps Deps) *Runner {
 	for _, message := range deps.Template.MemoryCompressionTask.Messages {
 		messages = append(messages, llmloop.MessageTemplate{Role: message.Role, Content: message.Content})
 	}
+	var bind func(context.Context, []llm.ToolDef) []llm.ToolDef
+	if deps.Quick && assessmentsEnabled {
+		bind = func(ctx context.Context, tools []llm.ToolDef) []llm.ToolDef {
+			paths, _ := ctx.Value(assessmentPathsKey{}).([]string)
+			if len(paths) == 0 {
+				return tools
+			}
+			bound, _ := assessmentToolDefs(tools, true, true, paths...)
+			return bound
+		}
+	}
 	runner.Runner = llmloop.NewRunner(llmloop.Deps{
 		LLMClient:       deps.LLMClient,
 		Model:           deps.Model,
@@ -95,7 +107,8 @@ func NewRunner(deps Deps) *Runner {
 		NewRequestMeta:  deps.NewRequestMeta,
 		MaxTokensBudget: deps.MaxTokensBudget,
 	}, llmloop.Task{
-		ToolDefs: llmloop.ReviewTools(deps.MainToolDefs, assessmentsEnabled),
+		BindTools: bind,
+		ToolDefs:  llmloop.ReviewTools(deps.MainToolDefs, assessmentsEnabled),
 		ExecuteTool: func(ctx context.Context, key string, call llm.ToolCall, record *session.TaskRecord, thinking string) llmloop.ToolOutcome {
 			checkpoint := runner.executeToolCall(ctx, key, call, record, thinking)
 			content := checkpoint.Data
@@ -130,7 +143,10 @@ func NewRunner(deps Deps) *Runner {
 	return runner
 }
 
-func assessmentToolDefs(defs []llm.ToolDef, scoped bool) ([]llm.ToolDef, bool) {
+// MaxQuestionChars bounds one follow-up question across the prompt, schema and validator.
+const MaxQuestionChars = 512
+
+func assessmentToolDefs(defs []llm.ToolDef, scoped, quick bool, paths ...string) ([]llm.ToolDef, bool) {
 	if !scoped {
 		return defs, false
 	}
@@ -155,22 +171,36 @@ func assessmentToolDefs(defs []llm.ToolDef, scoped bool) ([]llm.ToolDef, bool) {
 			state["description"] = "Supply explicit DONE with assessments for all selected paths, or FAILED if unable to complete."
 			properties["state"] = state
 		}
-		properties["assessments"] = map[string]any{
+		fields := map[string]any{
+			"path":       map[string]any{"type": "string"},
+			"assessment": map[string]any{"type": "string", "minLength": 1},
+		}
+		if quick {
+			fields["question"] = map[string]any{"type": "string", "minLength": 1, "maxLength": MaxQuestionChars, "description": "Optional unresolved material question for a deeper review. Omit when settled."}
+		}
+		assessment := map[string]any{
 			"type":        "array",
 			"description": "For a scoped review group, attest exactly once per selected path with a short specific review disposition. Do not claim completion for unreviewed changes.",
 			"items": map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"path":       map[string]any{"type": "string"},
-					"assessment": map[string]any{"type": "string", "minLength": 1},
-				},
+				"type":                 "object",
+				"properties":           fields,
 				"required":             []string{"path", "assessment"},
 				"additionalProperties": false,
 			},
 		}
+		if len(paths) > 0 {
+			fields["path"] = map[string]any{"type": "string", "enum": paths}
+			assessment["minItems"] = len(paths)
+			assessment["maxItems"] = len(paths)
+		}
+		properties["assessments"] = assessment
 		params["properties"] = properties
 		out[i].Function.Parameters = params
 		out[i].Function.RawDefinition = nil
+		if quick {
+			out[i].Function.Description = "Finish this group once. DONE requires one assessment for each allowed path. Include optional questions within their assessment. FAILED signals incomplete coverage."
+			continue
+		}
 		out[i].Function.Description += " For scoped review groups, DONE requires assessments for every selected path. Submit it once, after receiving all requested evidence. Only code_comment may accompany it; FAILED remains available when review cannot complete."
 	}
 	return out, enabled

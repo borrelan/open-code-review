@@ -242,11 +242,21 @@ func exportTree(ctx context.Context, r *gitcmd.Runner, repo, sha, directory stri
 				return nil, err
 			}
 			_, writeErr := file.Write(content)
-			if err := errors.Join(writeErr, file.Close()); err != nil {
+			if err := errors.Join(writeErr, file.Chmod(mode), file.Close()); err != nil {
 				return nil, err
 			}
 		}
 		offset = end
+	}
+	// A restrictive caller umask must not hide nested directories from the
+	// unprivileged scanner. The parent temp directory remains owner-only.
+	if err := filepath.WalkDir(directory, func(path string, entry os.DirEntry, err error) error {
+		if err != nil || !entry.IsDir() {
+			return err
+		}
+		return os.Chmod(path, 0755)
+	}); err != nil {
+		return nil, err
 	}
 	return tree, nil
 }

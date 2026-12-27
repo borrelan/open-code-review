@@ -25,6 +25,7 @@ type Profile struct {
 }
 
 type CheckSpec struct {
+	projectCommand   bool
 	ID               string   `json:"id"`
 	Tool             string   `json:"tool"`
 	Category         string   `json:"category"`

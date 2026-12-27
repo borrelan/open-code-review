@@ -5,6 +5,7 @@ package reviewtask
 
 import (
 	"encoding/json"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -247,5 +248,41 @@ func TestAssessmentMustFollowInvestigation(t *testing.T) {
 				t.Fatal("read evidence did not reach the reviewer")
 			}
 		})
+	}
+}
+
+func TestQuickAssessmentAndQuestionCardinality(t *testing.T) {
+	paths := []string{"a.go", "b.go"}
+	a := map[string]any{"path": "a.go", "assessment": "examined a"}
+	b := map[string]any{"path": "b.go", "assessment": "examined b"}
+	q := map[string]any{"path": "a.go", "question": "Can the caller send zero?"}
+	both := map[string]any{"path": "a.go", "assessment": "examined a", "question": "Who owns this?"}
+	for _, items := range [][]any{{a, b, q}, {q, a, b}, {both, b}} {
+		if err := validateAssessments(items, paths, true); err != nil {
+			t.Fatal(err)
+		}
+		if validateAssessments(items, paths, false) == nil {
+			t.Fatal("normal mode accepted extra question")
+		}
+	}
+	for _, items := range [][]any{{q, b}, {a, b, a}, {q, a, b, q}, {both, q, b}, {a, b, map[string]any{"path": "c.go", "question": "Other?"}}, {a, b, map[string]any{"path": "a.go", "question": " "}}, {a, b, map[string]any{"path": "a.go", "question": strings.Repeat("x", 513)}}, {a, b, map[string]any{"path": "a.go", "question": "why?", "unexpected": true}}} {
+		if validateAssessments(items, paths, true) == nil {
+			t.Fatal("invalid coverage accepted", items)
+		}
+	}
+}
+
+func TestQuickQuestionRepairReportsActualLength(t *testing.T) {
+	for _, n := range []int{512, 513, 802} {
+		err := validateAssessments([]any{map[string]any{"path": "x", "assessment": "tested", "question": strings.Repeat("\u754c", n)}}, []string{"x"}, true)
+		if n == 512 {
+			if err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		if err == nil || !strings.Contains(err.Error(), strconv.Itoa(n)) || !strings.Contains(err.Error(), "512") || !strings.Contains(err.Error(), "shorten") {
+			t.Fatal(err)
+		}
 	}
 }

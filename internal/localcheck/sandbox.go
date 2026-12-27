@@ -25,12 +25,21 @@ import (
 const stderrLimit = 8 << 10
 const controlTimeout = 15 * time.Second
 const defaultQLTYConfig = "config_version = \"0\"\n"
-const sandboxWrapper = `set -u
+const sandboxSetup = `set -u
 umask 077
 report=$1
 shift
 cp -R /source/. /workspace/ || exit 125
-cd /workspace || exit 125
+`
+
+var sourceSandbox = sandboxSetup + `cd /out || exit 125
+printf '{}\n' >clone.json || exit 125
+cat >source.yml <<'RULES' || exit 125
+` + sourceRules() + `RULES
+` + runCheck
+
+const sandboxWrapper = sandboxSetup + `cd /workspace || exit 125
+export PATH=/workspace/node_modules/.bin:$PATH
 if [ "$1" = qlty ]; then
  git -c core.hooksPath=/dev/null -c init.defaultBranch=main init --quiet --template= . || exit 125
  if [ ! -f .qlty/qlty.toml ]; then
@@ -39,9 +48,11 @@ if [ "$1" = qlty ]; then
   printf '%s\n' 'config_version = "0"' >.qlty/qlty.toml || exit 125
  fi
 fi
-version_status=1
+` + runCheck
+
+const runCheck = `version_status=1
 case "$1" in
- jscpd|qlty|eslint|knip|depcruise|tsc|vue-tsc|oxlint|ruff|semgrep|npm|pnpm|yarn|bun|cargo|python3)
+ /usr/local/bin/jscpd|/usr/local/bin/semgrep|jscpd|qlty|eslint|knip|depcruise|tsc|vue-tsc|oxlint|ruff|semgrep|npm|pnpm|yarn|bun|cargo|python3)
   "$1" --version >/out/version.stdout 2>/out/version.stderr
   version_status=$?
   ;;
@@ -69,6 +80,21 @@ fi
 head -c 8388609 "$payload"
 exit "$status"
 `
+
+func (spec CheckSpec) memoryMiB() int {
+	// The fixed clone detector indexes the entire tree in a single process.
+	if !spec.projectCommand && spec.Tool == "jscpd" {
+		return 2048
+	}
+	return 512
+}
+
+func (spec CheckSpec) sandbox() string {
+	if spec.projectCommand {
+		return sandboxWrapper
+	}
+	return sourceSandbox
+}
 
 type dockerControl struct{ binary, home, image string }
 type execution struct {
@@ -224,16 +250,17 @@ func (d *dockerControl) run(parent context.Context, source string, spec CheckSpe
 	if strings.ContainsAny(source, ",\r\n") {
 		return result, errors.New("unsupported source mount path")
 	}
+	memory := fmt.Sprintf("%dm", spec.memoryMiB())
 	args := []string{"create", "--pull", "never", "--name", name, "--label", "org.opencodereview.localcheck=" + label,
 		"--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-		"--user", "65534:65534", "--pids-limit", "128", "--memory", "512m", "--memory-swap", "512m", "--cpus", "2",
+		"--user", "65534:65534", "--pids-limit", "128", "--memory", memory, "--memory-swap", memory, "--cpus", "2",
 		"--mount", "type=bind,src=" + source + ",dst=/source,readonly",
 		"--tmpfs", "/workspace:rw,nosuid,nodev,size=192m,mode=1777", "--tmpfs", "/home/check:rw,nosuid,nodev,size=16m,mode=1777",
 		"--tmpfs", "/tmp:rw,nosuid,nodev,size=64m,mode=1777", "--tmpfs", "/out:rw,nosuid,nodev,size=128m,mode=1777",
 		"--env", "HOME=/home/check", "--env", "TMPDIR=/tmp", "--env", "LC_ALL=C", "--env", "CI=1",
 		"--env", "GIT_CONFIG_NOSYSTEM=1", "--env", "GIT_CONFIG_GLOBAL=/dev/null", "--env", "GIT_TERMINAL_PROMPT=0",
-		"--env", "PATH=/workspace/node_modules/.bin:/usr/local/bin:/usr/bin:/bin", "--workdir", "/workspace",
-		"--entrypoint", "/bin/sh", d.image, "-c", sandboxWrapper, "ocr-localcheck", spec.Report}
+		"--env", "PATH=/usr/local/bin:/usr/bin:/bin", "--workdir", "/workspace",
+		"--entrypoint", "/bin/sh", d.image, "-c", spec.sandbox(), "ocr-localcheck", spec.Report}
 	args = append(args, spec.Command...)
 	created, err := d.control(parent, args...)
 	if err != nil {

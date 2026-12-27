@@ -11,7 +11,7 @@ import (
 	"github.com/alibaba/open-code-review/internal/config/toolsconfig"
 )
 
-func TestMainReviewEvidenceReuseAndCompletion(t *testing.T) {
+func TestMainTaskReviewEvidenceReuseAndCompletion(t *testing.T) {
 	review, err := LoadDefault()
 	if err != nil {
 		t.Fatal(err)
@@ -39,6 +39,30 @@ func TestMainReviewEvidenceReuseAndCompletion(t *testing.T) {
 	}
 }
 
+func TestMainTaskTargetedFollowupGuidance(t *testing.T) {
+	review, err := LoadDefault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := review.MainTask.Messages[0].Content
+	for _, fragment := range []string{
+		"Use short, batched tool requests for outstanding facts", "assess directly when ready",
+		"prepared symbol/caller hints are present", "untrusted leads only",
+		"never invent line or call relationships", "On later passes, reuse prior assessments and read evidence",
+		"unsettled questions, new evidence and affected callers around confirmed findings",
+		"without replaying covered ground", "exactly one per selected path",
+		"Report only supported issues introduced or exposed by the change within <review_files>",
+		"Challenge earlier assessments using new evidence", "Do not restart discovery",
+	} {
+		if !strings.Contains(text, fragment) {
+			t.Errorf("loaded Main missing %q", fragment)
+		}
+	}
+	if strings.Contains(text, "Continue reviewing all files") {
+		t.Error("loaded Main restarts the full sweep")
+	}
+}
+
 func TestEvidenceDecisionProtocol(t *testing.T) {
 	review, err := LoadDefault()
 	if err != nil {
@@ -60,7 +84,7 @@ func TestEvidenceDecisionProtocol(t *testing.T) {
 	}
 }
 
-func TestReviewEvidenceProtocolAcrossStages(t *testing.T) {
+func TestReviewProtocolAcrossStages(t *testing.T) {
 	review, err := LoadDefault()
 	if err != nil {
 		t.Fatal(err)

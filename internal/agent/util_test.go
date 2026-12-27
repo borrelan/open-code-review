@@ -9,8 +9,72 @@ import (
 
 	"github.com/alibaba/open-code-review/internal/config/template"
 	"github.com/alibaba/open-code-review/internal/llm"
+	"github.com/alibaba/open-code-review/internal/model"
 	"github.com/alibaba/open-code-review/internal/session"
 )
+
+func TestConfirmedCommentsTargetedFollowup(t *testing.T) {
+	review, err := template.LoadDefault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	comments := []model.LlmComment{{
+		Path:         "owner.go",
+		ExistingCode: "release()\nreturn result",
+		Content:      "The caller can read released state.\nKeep it alive through the read.",
+	}}
+	block := buildConfirmedCommentsBlock(comments)
+	for _, fragment := range []string{
+		"Do not repeat them.", "Reuse prior assessments and read evidence",
+		"unsettled questions", "new evidence", "affected callers around confirmed findings",
+		"do not replay covered ground", "every selected file in <review_files> is assessed",
+		"report any other supported new issues", "no issue quota",
+		"<confirmed_findings>\n1. owner.go\n",
+		"code: release() return result", "issue: The caller can read released state. Keep it alive through the read.",
+		"</confirmed_findings>",
+	} {
+		if !strings.Contains(block, fragment) {
+			t.Errorf("confirmed block missing %q: %s", fragment, block)
+		}
+	}
+	if strings.Contains(block, "Continue reviewing all files") {
+		t.Error("confirmed block restarts the full sweep")
+	}
+	const patch = "<file path=\"owner.go\">\n+release()\n</file>\n<file path=\"caller.go\">\n+read(result)\n</file>"
+	reviewer := &Agent{args: Args{Template: *review}}
+	messages := reviewer.buildMainTaskMessages(nil, "", "", patch, "", block)
+	if len(messages) != len(review.MainTask.Messages) {
+		t.Fatalf("rendered %d messages, want %d", len(messages), len(review.MainTask.Messages))
+	}
+	user := messages[1].ExtractText()
+	if !strings.Contains(user, patch) || !strings.Contains(user, block) || strings.Contains(user, "{{confirmed_comments}}") {
+		t.Fatalf("follow-up lost complete selected diff or confirmed block: %s", user)
+	}
+	if !strings.Contains(messages[0].ExtractText(), "exactly one per selected path") {
+		t.Fatal("follow-up lost the per-file assessment obligation")
+	}
+}
+
+func TestConfirmedCommentsEmptyAndBounded(t *testing.T) {
+	if got := buildConfirmedCommentsBlock(nil); got != "" {
+		t.Fatalf("empty confirmed block = %q", got)
+	}
+	block := buildConfirmedCommentsBlock([]model.LlmComment{{
+		Path: "owner.go", ExistingCode: strings.Repeat("x", confirmedMaxExistingCode+10),
+		Content: strings.Repeat("y", confirmedMaxContent+10),
+	}, {Path: "caller.go", Content: "A distinct supported issue."}})
+	if !strings.Contains(block, "code: "+strings.Repeat("x", confirmedMaxExistingCode)+"...\n") ||
+		strings.Contains(block, strings.Repeat("x", confirmedMaxExistingCode+1)) {
+		t.Error("confirmed code truncation changed")
+	}
+	if !strings.Contains(block, "issue: "+strings.Repeat("y", confirmedMaxContent)+"...\n") ||
+		strings.Contains(block, strings.Repeat("y", confirmedMaxContent+1)) {
+		t.Error("confirmed content truncation changed")
+	}
+	if !strings.Contains(block, "2. caller.go\n   issue: A distinct supported issue.\n") {
+		t.Error("confirmed block lost another issue")
+	}
+}
 
 func TestStripEmptyPlanBlock(t *testing.T) {
 	tests := []struct {

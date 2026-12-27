@@ -58,7 +58,9 @@ func buildConfirmedCommentsBlock(comments []model.LlmComment) string {
 	var sb strings.Builder
 	sb.WriteString("The following issues were already identified and confirmed in a prior review pass. " +
 		"Do not repeat them. " +
-		"Continue reviewing all files in <review_files> and report any other real issues you find.\n\n")
+		"Reuse prior assessments and read evidence; do not replay covered ground. " +
+		"Target unsettled questions, new evidence and affected callers around confirmed findings. " +
+		"Ensure every selected file in <review_files> is assessed and report any other supported new issues; no issue quota.\n\n")
 	sb.WriteString("<confirmed_findings>\n")
 	for i, cm := range comments {
 		sb.WriteString(fmt.Sprintf("%d. %s\n", i+1, cm.Path))

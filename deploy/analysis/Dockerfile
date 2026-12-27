@@ -52,6 +52,11 @@ path.write_bytes(binary)
 path.chmod(0o755)
 PY
 
+RUN uv pip install --python /usr/bin/python3 --target /opt/ocr/parsers --only-binary :all: \
+    tree-sitter==0.25.2 tree-sitter-rust==0.24.0 tree-sitter-go==0.25.0 \
+    tree-sitter-java==0.23.5 tree-sitter-dart==0.1.0 tree-sitter-python==0.25.0 \
+    tree-sitter-javascript==0.25.0 tree-sitter-typescript==0.23.2
+COPY fact_sources.py source_facts.py rust_facts.py go_java_facts.py python_dart_facts.py web_facts.py /opt/ocr/
 COPY locale-facts.cjs /opt/ocr/locale-facts.cjs
 USER 65534:65534
 WORKDIR /workspace

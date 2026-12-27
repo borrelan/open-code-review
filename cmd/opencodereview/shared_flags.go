@@ -131,6 +131,9 @@ func validateReviewOptions(opts *reviewOptions) error {
 	if err := validateDiffMode(opts.from, opts.to, opts.commit); err != nil {
 		return err
 	}
+	if opts.quick && (opts.from == "" && opts.commit == "" || opts.analysis || opts.plan || opts.effort != "" || opts.noFilter) {
+		return fmt.Errorf("--quick requires a range or commit and uses one filtered diff pass; omit --analysis, --plan, --effort and --no-filter")
+	}
 	if opts.evidencePath != "" && opts.from == "" && opts.commit == "" {
 		return fmt.Errorf("--evidence requires --from or --commit")
 	}
@@ -230,6 +233,7 @@ func registerReviewFlags(cmd *cobra.Command, opts *reviewOptions) {
 	addCollectionFlags(cmd, opts, true)
 	addProviderFlag(cmd, &opts.provider)
 	addModelFlag(cmd, &opts.model)
+	cmd.Flags().BoolVar(&opts.quick, "quick", false, "review changed hunks with prepared evidence and list open questions, without interactive searches")
 	cmd.Flags().StringVar(&opts.effort, "effort", "", "review effort preset: low | medium | high (\"\" = configured or default medium)")
 	cmd.RegisterFlagCompletionFunc("effort", completeEnum(template.EffortNames()...))
 	cmd.Flags().BoolVar(&opts.plan, "plan", false, "allow review planning when needed; OCR may skip it for some groups")

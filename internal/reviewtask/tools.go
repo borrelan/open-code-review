@@ -14,6 +14,7 @@ import (
 	"github.com/alibaba/open-code-review/internal/session"
 	"github.com/alibaba/open-code-review/internal/telemetry"
 	"github.com/alibaba/open-code-review/internal/tool"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -49,7 +50,7 @@ func (r *Runner) executeToolCall(ctx context.Context, taskKey string, call llm.T
 		switch state {
 		case "DONE":
 			if paths, _ := ctx.Value(assessmentPathsKey{}).([]string); len(paths) > 0 {
-				if err := validateAssessments(args["assessments"], paths); err != nil {
+				if err := validateAssessments(args["assessments"], paths, r.deps.Quick); err != nil {
 					return tool.Of("Error: " + err.Error())
 				}
 				reads, _ := ctx.Value(readSnapshotKey{}).(*ReadSnapshot)
@@ -126,6 +127,16 @@ func (r *Runner) executeToolCall(ctx context.Context, taskKey string, call llm.T
 				var d *model.Diff
 				if r.deps.DiffLookup != nil {
 					d = r.deps.DiffLookup(cm.Path)
+				}
+				// Quick review admits only excerpts grounded in this group's hunks.
+				if r.deps.Quick {
+					paths, _ := ctx.Value(assessmentPathsKey{}).([]string)
+					if d == nil || !slices.Contains(paths, cm.Path) || !diff.ResolveHunkComment(cm, d) {
+						r.RecordWarning("quick_anchor_unverified", taskKey, "A proposed finding could not be matched to this group's diff. It was withheld and retained in the session for deeper review.")
+						continue
+					}
+					r.deps.CommentCollector.Add(*cm)
+					continue
 				}
 				// Resolution order: the comment's own file, then a cross-file
 				// search, then the LLM. The cross-file search precedes the LLM
@@ -249,30 +260,59 @@ func (r *Runner) executeToolCall(ctx context.Context, taskKey string, call llm.T
 	return checkpoint
 }
 
-func validateAssessments(raw any, paths []string) error {
+func validateAssessments(raw any, paths []string, quick bool) error {
 	items, ok := raw.([]any)
-	if !ok || len(items) != len(paths) {
-		return fmt.Errorf("task_done DONE requires exactly one assessment per selected path %q; submit assessments [{path, assessment}]", paths)
+	if !ok {
+		return fmt.Errorf("task_done requires assessments for the selected paths %q", paths)
 	}
-	remaining := make(map[string]bool, len(paths))
+	// A question can accompany its disposition or be sent separately. Track
+	// each independently so a question can never substitute for coverage.
+	type state struct{ assessed, asked bool }
+	selected := make(map[string]state, len(paths))
 	for _, path := range paths {
-		remaining[path] = true
+		selected[path] = state{}
 	}
 	for _, item := range items {
-		entry, ok := item.(map[string]any)
-		if !ok || len(entry) != 2 {
-			return fmt.Errorf("each assessment must contain only path and assessment strings")
+		entry, _ := item.(map[string]any)
+		path, _ := entry["path"].(string)
+		seen, known := selected[path]
+		if !known {
+			return fmt.Errorf("unselected assessment path; use the selected paths %q", paths)
 		}
-		path, pathOK := entry["path"].(string)
-		assessment, assessmentOK := entry["assessment"].(string)
-		if !pathOK || !remaining[path] {
-			return fmt.Errorf("assessment path is duplicate or unselected; use every exact selected path once: %q", paths)
+		count := 1
+		if v, exists := entry["assessment"]; exists {
+			text, ok := v.(string)
+			if !ok || strings.TrimSpace(text) == "" || !utf8.ValidString(text) || seen.assessed {
+				return fmt.Errorf("expected one nonempty assessment for %q", path)
+			}
+			seen.assessed = true
+			count++
 		}
-		if !assessmentOK || strings.TrimSpace(assessment) == "" || !utf8.ValidString(assessment) {
-			return fmt.Errorf("assessment must be a nonempty specific review disposition")
+		if q, exists := entry["question"]; quick && exists {
+			text, ok := q.(string)
+			if seen.asked {
+				return fmt.Errorf("duplicate question for %q; combine into one question", path)
+			}
+			if !ok || strings.TrimSpace(text) == "" {
+				return fmt.Errorf("invalid question for %q; omit the field when settled", path)
+			}
+			if n := utf8.RuneCountInString(text); n > MaxQuestionChars {
+				return fmt.Errorf("question for %q has %d characters; shorten to at most %d and resubmit task_done with all assessments, without repeating comments", path, n, MaxQuestionChars)
+			}
+			seen.asked = true
+			count++
 		}
-		delete(remaining, path)
+		if count == 1 || len(entry) != count {
+			return fmt.Errorf("invalid assessment fields for %q", path)
+		}
+		selected[path] = seen
 	}
+	for _, path := range paths {
+		if !selected[path].assessed {
+			return fmt.Errorf("task_done DONE requires exactly one assessment per selected path %q; missing %q", paths, path)
+		}
+	}
+
 	return nil
 }
 

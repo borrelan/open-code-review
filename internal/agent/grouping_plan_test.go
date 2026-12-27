@@ -358,3 +358,55 @@ func TestLargeGroupingFallback(t *testing.T) {
 		})
 	}
 }
+
+func TestQuickGroupsUseLocalAffinityAndPreserveEveryPath(t *testing.T) {
+	files := make([]model.Diff, 23)
+	for i := range files {
+		files[i] = model.Diff{NewPath: fmt.Sprintf("dir%02d/diff%02d.rs", i, i), Diff: "+fn example() {}", Insertions: 1}
+	}
+	for _, limit := range []int{10, 3, 1} {
+		c := &fakeGroupingClient{}
+		result := groupDiffs(t.Context(), files, c, "model", groupingSkipTemplate(2, 200), 20000, &groupingSessionOpts{quick: true, promptFits: func(ds []model.Diff) bool { return len(ds) <= limit }})
+		if c.called || limit == 10 && len(result.groups) != 3 {
+			t.Fatal(c.called, len(result.groups))
+		}
+		seen := map[string]bool{}
+		for _, g := range result.groups {
+			if len(g.Diffs) == 0 || len(g.Diffs) > limit {
+				t.Fatal(len(g.Diffs))
+			}
+			for _, d := range g.Diffs {
+				if seen[d.NewPath] {
+					t.Fatal(d.NewPath)
+				}
+				seen[d.NewPath] = true
+			}
+		}
+		if len(seen) != len(files) {
+			t.Fatal(seen)
+		}
+	}
+}
+
+func TestQuickGroupsFillAroundSeparatedStrongLinks(t *testing.T) {
+	a := &groupingAnalysis{quick: true, files: make([]model.Diff, 20), profiles: make([]fileProfile, 20)}
+	// Each end of a strong pair may occur far from the other in Git order.
+	for i := 0; i < 4; i++ {
+		a.edges = append(a.edges, affinityEdge{filePair: pair(i*4+1, 19-i*4), score: strongAffinity})
+	}
+	gs, _ := a.localGroups(groupingSkipTemplate(2, 200), 200)
+	if len(gs) != 2 {
+		t.Fatalf("expected two batches, got %+v", gs)
+	}
+	for _, group := range gs {
+		included := map[int]bool{}
+		for _, i := range group.Indices {
+			included[i] = true
+		}
+		for _, e := range a.edges {
+			if included[e.left] != included[e.right] {
+				t.Fatal("lost related change", group)
+			}
+		}
+	}
+}

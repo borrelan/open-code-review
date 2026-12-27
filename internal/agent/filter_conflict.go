@@ -13,6 +13,7 @@ import (
 type filterCorrection string
 
 const (
+	missingDecision      filterCorrection = "The response contained no usable decision. Call exactly one tool now using the supplied evidence. Use approve_all_comments to keep all or report_incorrect_comments with analysis and nonempty comment_ids to remove. Prose alone cannot settle the review."
 	emptyRemoval         filterCorrection = "The empty removal list was invalid. Decide again using the same evidence. Call approve_all_comments to keep all, or report_incorrect_comments with at least one valid comment ID to remove."
 	conflictingDecisions filterCorrection = "The previous filter decisions conflicted. Replace the earlier output instructions. Reassess each original candidate against the evidence independently. Call resolve_review_conflict once, covering every ID exactly once. Give the deciding evidence for each verdict. Keep separate supported issues even on the same line. Mark the verdict unresolved if the evidence cannot settle it."
 )

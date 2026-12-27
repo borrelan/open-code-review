@@ -42,7 +42,7 @@ func TestCollectTypeScriptFailureKeepsLocatedFindingsAndPrivateDetails(t *testin
 	gitFixture(t, repo, "add", "example.ts")
 	gitFixture(t, repo, "commit", "-qm", "TypeScript head")
 	head := gitFixture(t, repo, "rev-parse", "HEAD")
-	b, err := Collect(t.Context(), Options{RepoDir: repo, BaseSHA: base, HeadSHA: head, Image: "checks:local"})
+	b, err := Collect(t.Context(), Options{AllowProjectCommands: true, RepoDir: repo, BaseSHA: base, HeadSHA: head, Image: "checks:local"})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/alibaba/open-code-review/internal/evidence"
+	"github.com/alibaba/open-code-review/internal/llm"
 	"github.com/alibaba/open-code-review/internal/session"
 )
 
@@ -26,6 +27,83 @@ func TestNativeLocalEvidencePipeline(t *testing.T) {
 		}
 		t.Skip("set OCR_TEST_ANALYSIS_IMAGE to an existing analysis image for native analyzer proof")
 	}
+	t.Run("source-only", func(t *testing.T) {
+		repo, _ := initRepoWithCommit(t, "inert inputs")
+		commitFile(t, repo, "Cargo.toml", "[package]\nname = \"never-build\"\n", "manifest")
+		if err := os.MkdirAll(filepath.Join(repo, ".opencodereview"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		commitFile(t, repo, ".opencodereview/checks.json", "invalid profile must not be loaded", "policy")
+		if err := os.MkdirAll(filepath.Join(repo, "src"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		for path, code := range map[string]string{
+			"src/graph.go":    "package graph\ntype A struct{ b *B }\ntype B struct{ a *A }\nfunc orphan() {}\n",
+			"one/A.java":      "package one; import two.B; public class A { private void orphan() {} }",
+			"two/B.java":      "package two; import one.A; public class B {}",
+			"pkg/__init__.py": "# package\n",
+			"pkg/a.py":        "from .b import value\ndef _orphan(): pass\n",
+			"pkg/b.py":        "from .a import value\n",
+			"a.dart":          "import 'b.dart';\nvoid _orphan() {}\n",
+			"b.dart":          "import 'a.dart';\n",
+			"a.ts":            "import './b.js';\nfunction orphan() {}\n",
+			"b.js":            "import './a.ts';\n",
+		} {
+			target := filepath.Join(repo, path)
+			if err := os.MkdirAll(filepath.Dir(target), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(target, []byte(code), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		body := "pub fn bound(x:i32)->i32 {\n" + strings.Repeat(" let value = x + 1;\n", 22)
+		commitFile(t, repo, "src/first.rs", "use crate::second::bound as other;\n"+body+"if x == 1 { 1 } else if x == 2 { 3 } else { 0 }\n}\n", "baseline")
+		commitFile(t, repo, "src/second.rs", "use crate::first::bound as other;\nfn orphan() {} // orphan\n#[test] fn test_case() {}\nfn called() {}\nfn raw() {}\npub fn caller() { called(); take(&raw); take(&raw.field); take(&raw const value); take(&raw mut value); }\n"+body+"if x == 1 { 1 } else if x == 1 { 3 } else { 0 }\n}\n", "candidate")
+		freshOCRHome(t)
+		var called atomic.Bool
+		startWorkspaceToolModel(t, func(w http.ResponseWriter, req llm.ChatRequest) {
+			var text strings.Builder
+			for _, m := range req.Messages {
+				text.WriteString(m.ExtractText())
+			}
+			for _, want := range []string{"source-clones", "source-branches", "rust-repeated-condition", "source-rust-architecture", "source-rust-unused"} {
+				if !strings.Contains(text.String(), want) {
+					t.Errorf("request missing %s", want)
+				}
+			}
+			called.Store(true)
+			sendWorkspaceToolCalls(t, w, workspaceToolCall("done", "task_done", fixtureDoneArgs("src/second.rs")))
+		})
+		artifacts := t.TempDir()
+		out, stderr, err := runReviewCapturingBoth(t, repo, "json", "--collect", "--analysis-image", image, "--evidence-artifacts", artifacts, "--effort", "medium", "--concurrency", "1")
+		if err != nil || !called.Load() {
+			t.Fatalf("source-only review %v %.300s %.300s", err, stderr, out)
+		}
+		raw, err := os.ReadFile(filepath.Join(artifacts, "evidence.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		bundle, err := evidence.Load(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := 0
+		for _, c := range bundle.Checks {
+			if strings.HasPrefix(c.ID, "source-") {
+				found++
+				if strings.HasSuffix(c.Tool, "-facts") && len(c.Findings) != 1 {
+					t.Fatalf("expected one lead for %s: %+v", c.ID, c.Findings)
+				}
+				if c.Status != "completed" || c.Baseline == nil || c.Baseline.State != "comparable" || len(c.Findings) == 0 {
+					t.Fatalf("incomplete analyzer %s: %s %d", c.ID, c.Status, len(c.Findings))
+				}
+			}
+		}
+		if found != 14 {
+			t.Fatal("missing source checks")
+		}
+	})
 	repo, _ := initRepoWithCommit(t, "native analysis base")
 	write := func(path, content string) {
 		t.Helper()
@@ -85,7 +163,7 @@ func TestNativeLocalEvidencePipeline(t *testing.T) {
 	}
 	output := filepath.Join(artifacts, "evidence.json")
 	collect := newCollectCommand()
-	collect.SetArgs([]string{"--repo", repo, "--from", "HEAD~1", "--analysis-image", image, "--evidence-artifacts", artifacts, "--output", output})
+	collect.SetArgs([]string{"--allow-project-commands", "--repo", repo, "--from", "HEAD~1", "--analysis-image", image, "--evidence-artifacts", artifacts, "--output", output})
 	if err := collect.ExecuteContext(t.Context()); err != nil {
 		t.Fatal(err)
 	}

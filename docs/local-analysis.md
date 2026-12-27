@@ -44,7 +44,43 @@ inside this sandbox. Each check receives a fresh copy; the working checkout and
 other checks' workspaces are not modified. Submodules, symlinks and protected
 paths omitted from export are accounted for; their absence is not coverage.
 
-Discovery reuses existing project checks and configured analyzers. Supplemental
+Both commands default to source-only collection. They run the image's JSCPD
+clone detector and fixed Semgrep branch rules for Rust, Go, JavaScript,
+TypeScript and Java. They do not invoke project scripts, compilers, Cargo
+or repository check profiles. The clone detector uses one worker with a
+2 GiB container limit. Other checks retain 512 MiB. A combined review
+retains diagnostics and stops before inference if a required check fails
+or a comparison base exists without a comparable result.
+
+For each supported language present at the exported head, the image runs
+two fixed Tree-sitter checks on both revisions. They produce source leads.
+
+| Language | Architecture | Possible unused code |
+| --- | --- | --- |
+| Rust | Reciprocal explicit imports under a conventional src root | Private top-level functions |
+| Go | Reciprocal field types within one package | Unexported package functions |
+| Python | Reciprocal relative imports in regular packages | Private package functions |
+| Java | Reciprocal explicit imports of public types in one source root | Private unannotated methods |
+| Dart | Reciprocal relative imports outside part libraries | Private standalone top-level functions |
+| JavaScript and TypeScript | Unambiguous reciprocal relative imports | Non-exported module functions |
+
+An unused candidate has a single identifier occurrence in the inspected
+scope. Dynamic references, code generation, conditional builds, aliases,
+macros and project-specific layer rules require additional investigation.
+A parse error fails the check. Unmatched languages do not receive equivalent
+coverage. Rebuild the image when updating the parser scripts or grammar pins.
+
+For a first pass, use `ocr review --quick --from BASE --to HEAD --collect
+--analysis-image IMAGE`. This mode sends grouped changes and prepared evidence,
+keeps per-path assessments and validates findings. It offers only comment and
+completion tools. Unanswered questions appear as investigation_needed notices
+separate from findings. Omit --quick for a separate full investigation.
+The two passes have distinct review identities.
+
+Only standalone `ocr collect --allow-project-commands` enables execution of
+repository commands. Reserve this for trusted inputs, including the head
+revision. Build scripts and configuration can execute code even in a linter.
+In that mode discovery reuses existing project checks and configured analyzers. Supplemental
 duplication and structure checks fill gaps. A project can select exact checks,
 configuration inputs, native report formats and architecture context through
 `.opencodereview/checks.json`:

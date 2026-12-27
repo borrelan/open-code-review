@@ -93,7 +93,7 @@ func fakeDocker(t *testing.T, mode string) string {
 func TestCollectRetainsFailedBaseWhenHeadCompletesWithoutFindings(t *testing.T) {
 	repo, base, head := collectorRepo(t)
 	fakeDocker(t, "base-failed-empty")
-	b, err := Collect(t.Context(), Options{RepoDir: repo, BaseSHA: base, HeadSHA: head, Image: "checks:local"})
+	b, err := Collect(t.Context(), Options{AllowProjectCommands: true, RepoDir: repo, BaseSHA: base, HeadSHA: head, Image: "checks:local"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +111,7 @@ func TestCollectSandboxPathsPreserveOriginalArtifactBytes(t *testing.T) {
 	repo, base, head := collectorRepo(t)
 	fakeDocker(t, "absolute")
 	artifacts := t.TempDir()
-	b, err := Collect(t.Context(), Options{RepoDir: repo, BaseSHA: base, HeadSHA: head, Image: "checks:local", ArtifactsDir: artifacts})
+	b, err := Collect(t.Context(), Options{AllowProjectCommands: true, RepoDir: repo, BaseSHA: base, HeadSHA: head, Image: "checks:local", ArtifactsDir: artifacts})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +151,7 @@ func TestCollectImmutableSandboxAndBaseline(t *testing.T) {
 	repo, base, head := collectorRepo(t)
 	log := fakeDocker(t, "")
 	artifacts := t.TempDir()
-	bundle, err := Collect(t.Context(), Options{RepoDir: repo, BaseSHA: base, HeadSHA: head, Image: "checks:local", ArtifactsDir: artifacts})
+	bundle, err := Collect(t.Context(), Options{AllowProjectCommands: true, RepoDir: repo, BaseSHA: base, HeadSHA: head, Image: "checks:local", ArtifactsDir: artifacts})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -261,7 +261,7 @@ func TestCollectFailureCannotBecomePass(t *testing.T) {
 			repo, base, head := collectorRepo(t)
 			log := fakeDocker(t, mode)
 			started := time.Now()
-			b, err := Collect(t.Context(), Options{RepoDir: repo, BaseSHA: base, HeadSHA: head, Image: "checks:local"})
+			b, err := Collect(t.Context(), Options{AllowProjectCommands: true, RepoDir: repo, BaseSHA: base, HeadSHA: head, Image: "checks:local"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -289,7 +289,7 @@ func TestCollectConfigChangePreventsBaseline(t *testing.T) {
 	gitFixture(t, repo, "add", "rules.json")
 	gitFixture(t, repo, "commit", "-qm", "config")
 	head := gitFixture(t, repo, "rev-parse", "HEAD")
-	b, err := Collect(t.Context(), Options{RepoDir: repo, BaseSHA: base, HeadSHA: head, Image: "checks:local"})
+	b, err := Collect(t.Context(), Options{AllowProjectCommands: true, RepoDir: repo, BaseSHA: base, HeadSHA: head, Image: "checks:local"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -379,7 +379,7 @@ func TestCollectRejectsRepositoryDocker(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "repository-docker-executed")
 	fixtureExecutable(t, repo, "docker", localcheckProcessFixture{Kind: "marker", Marker: marker})
 	t.Setenv("PATH", repo+string(os.PathListSeparator)+os.Getenv("PATH"))
-	if _, err := Collect(context.Background(), Options{RepoDir: repo, BaseSHA: base, HeadSHA: head, Image: "checks:local"}); err == nil {
+	if _, err := Collect(context.Background(), Options{AllowProjectCommands: true, RepoDir: repo, BaseSHA: base, HeadSHA: head, Image: "checks:local"}); err == nil {
 		t.Fatal("repository-controlled Docker executable admitted")
 	}
 	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
@@ -390,7 +390,7 @@ func TestCollectRejectsRepositoryDocker(t *testing.T) {
 func TestCollectReusesOnlyMatchingCompletedHead(t *testing.T) {
 	repo, base, head := collectorRepo(t)
 	log := fakeDocker(t, "")
-	options := Options{RepoDir: repo, BaseSHA: base, HeadSHA: head, Image: "checks:local"}
+	options := Options{AllowProjectCommands: true, RepoDir: repo, BaseSHA: base, HeadSHA: head, Image: "checks:local"}
 	original, err := Collect(t.Context(), options)
 	if err != nil {
 		t.Fatal(err)
@@ -472,7 +472,7 @@ func TestPolicyRevisionIsIndependentOfComparisonBase(t *testing.T) {
 	gitFixture(t, repo, "add", "example.go")
 	gitFixture(t, repo, "commit", "-qm", "new head")
 	head := gitFixture(t, repo, "rev-parse", "HEAD")
-	b, err := Collect(t.Context(), Options{RepoDir: repo, BaseSHA: base, HeadSHA: head, PolicySHA: policy, Image: "checks:local"})
+	b, err := Collect(t.Context(), Options{AllowProjectCommands: true, RepoDir: repo, BaseSHA: base, HeadSHA: head, PolicySHA: policy, Image: "checks:local"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -486,7 +486,7 @@ func TestDockerPrerequisitesAndControlFailuresFailClosed(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			repo, base, head := collectorRepo(t)
 			log := fakeDocker(t, mode)
-			if _, err := Collect(t.Context(), Options{RepoDir: repo, BaseSHA: base, HeadSHA: head, Image: "checks:local"}); err == nil {
+			if _, err := Collect(t.Context(), Options{AllowProjectCommands: true, RepoDir: repo, BaseSHA: base, HeadSHA: head, Image: "checks:local"}); err == nil {
 				t.Fatalf("Docker %s failure became successful collection", mode)
 			}
 			calls, _ := os.ReadFile(log)
@@ -511,7 +511,7 @@ func TestStatusDiagnosticsAreBoundedSanitizedAndRetrievable(t *testing.T) {
 	gitFixture(t, repo, "add", "example.go")
 	gitFixture(t, repo, "commit", "-qm", "status head")
 	head := gitFixture(t, repo, "rev-parse", "HEAD")
-	b, err := Collect(t.Context(), Options{RepoDir: repo, BaseSHA: base, HeadSHA: head, Image: "checks:local"})
+	b, err := Collect(t.Context(), Options{AllowProjectCommands: true, RepoDir: repo, BaseSHA: base, HeadSHA: head, Image: "checks:local"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -589,7 +589,7 @@ func TestDefaultSmellsAndStructuredDiscovery(t *testing.T) {
 func TestVersionCaptureAllowsBaselineWithoutReportVersion(t *testing.T) {
 	repo, base, head := collectorRepo(t)
 	fakeDocker(t, "versionfallback")
-	b, err := Collect(t.Context(), Options{RepoDir: repo, BaseSHA: base, HeadSHA: head, Image: "checks:local"})
+	b, err := Collect(t.Context(), Options{AllowProjectCommands: true, RepoDir: repo, BaseSHA: base, HeadSHA: head, Image: "checks:local"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -618,7 +618,7 @@ func TestVersionCaptureAllowsBaselineWithoutReportVersion(t *testing.T) {
 func TestRootCommitHasNoInheritedPolicy(t *testing.T) {
 	repo, root, _ := collectorRepo(t)
 	log := fakeDocker(t, "")
-	b, err := Collect(t.Context(), Options{RepoDir: repo, HeadSHA: root, Image: "checks:local"})
+	b, err := Collect(t.Context(), Options{AllowProjectCommands: true, RepoDir: repo, HeadSHA: root, Image: "checks:local"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -643,7 +643,7 @@ func TestRepositoryGitExecutableIsNeverExecuted(t *testing.T) {
 	if _, err := os.Stat(sentinel); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("public Git qualification executed repository code")
 	}
-	if _, err := Collect(t.Context(), Options{RepoDir: repo, BaseSHA: base, HeadSHA: head, Image: "checks:local"}); err == nil {
+	if _, err := Collect(t.Context(), Options{AllowProjectCommands: true, RepoDir: repo, BaseSHA: base, HeadSHA: head, Image: "checks:local"}); err == nil {
 		t.Fatal("repository-local Git was admitted")
 	}
 	if _, err := os.Stat(sentinel); !errors.Is(err, os.ErrNotExist) {
@@ -687,5 +687,96 @@ func TestExportRejectsUnsafeTrackedPathAndBoundsLargeFiles(t *testing.T) {
 	sha = commitFixtureEntry(t, repo, sha, "100644", "unsafe\nname.go", "bad path")
 	if _, err := exportTree(t.Context(), r, repo, sha, t.TempDir()); err == nil {
 		t.Fatal("unsafe tracked path reached the sandbox")
+	}
+}
+
+func TestCollectSourceOnlyDefault(t *testing.T) {
+	repo, base, head := collectorRepo(t)
+	log := fakeDocker(t, "absolute")
+	opts := Options{RepoDir: repo, BaseSHA: base, HeadSHA: head, Image: "checks:local"}
+	_, err := Collect(t.Context(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := string(data)
+	for _, unsafe := range []string{"fixture-check", "/workspace/node_modules/.bin", "literal;$(no-host-shell)"} {
+		if strings.Contains(calls, unsafe) {
+			t.Fatalf("source-only invoked project settings %s", unsafe)
+		}
+	}
+	for _, arg := range []string{"/usr/local/bin/jscpd", "/usr/local/bin/semgrep"} {
+		if !strings.Contains(calls, arg) {
+			t.Fatalf("source checks missing %s", arg)
+		}
+	}
+	opts.ProfilePath = DefaultProfilePath
+	if _, err := Collect(t.Context(), opts); err == nil || !strings.Contains(err.Error(), "project commands") {
+		t.Fatal("source-only accepted repository profile", err)
+	}
+}
+
+func TestSourceLanguageCoverage(t *testing.T) {
+	files := map[string]treeFile{"a.rs": {}, "x.py": {}, "x.go": {}, "src/B.java": {}, "lib/x.dart": {}, "a.tsx": {}, "b.js": {}, "c.mts": {}, "README.md": {}}
+	p := sourceOnlyProfile(sourceLanguages(files))
+	if len(p.Checks) != 14 {
+		t.Fatal(p.Checks)
+	}
+	for _, lang := range []string{"rust", "python", "go", "java", "dart", "web"} {
+		for _, category := range []string{"architecture", "unused"} {
+			id := "source-" + lang + "-" + category
+			matched := false
+			for _, c := range p.Checks {
+				if c.ID == id && c.Category == category && !c.projectCommand && strings.Join(c.Command, " ") == "/usr/bin/python3 -I -B /opt/ocr/source_facts.py "+lang+" "+category {
+					matched = true
+				}
+			}
+			if !matched {
+				t.Fatal(id)
+			}
+		}
+	}
+	if len(sourceOnlyProfile(sourceLanguages(map[string]treeFile{"test.go.bak": {}, "ts": {}})).Checks) != 2 {
+		t.Fatal("incorrect extension selection")
+	}
+}
+func TestRequireSourceChecks(t *testing.T) {
+	b := &evidence.Bundle{BaseSHA: strings.Repeat("a", 40)}
+	for _, spec := range sourceOnlyProfile(map[string]bool{"rust": true}).Checks {
+		b.Checks = append(b.Checks, evidence.Check{ID: spec.ID, Tool: spec.Tool, Status: "completed", Baseline: &evidence.Baseline{State: "comparable", Status: "completed"}})
+	}
+	if err := RequireSourceChecks(b); err != nil {
+		t.Fatal(err)
+	}
+	complete := b.Checks
+	b.Checks = complete[:3]
+	if RequireSourceChecks(b) == nil {
+		t.Fatal("missing second Rust check")
+	}
+	b.Checks = complete[:2]
+	if err := RequireSourceChecks(b); err != nil {
+		t.Fatal(err)
+	}
+	b.Checks = complete
+	b.Checks[2].Status = "failed"
+	if RequireSourceChecks(b) == nil {
+		t.Fatal("failed Rust check")
+	}
+	b.Checks[2].Status = "completed"
+	b.Checks[0].Baseline.State = "unavailable"
+	if RequireSourceChecks(b) == nil {
+		t.Fatal("unavailable baseline accepted")
+	}
+	b.Checks[0].Baseline.State = "comparable"
+	b.Checks[1].Status = "failed"
+	if RequireSourceChecks(b) == nil {
+		t.Fatal("failed head accepted")
+	}
+	b.Checks = b.Checks[:1]
+	if RequireSourceChecks(b) == nil {
+		t.Fatal("missing check accepted")
 	}
 }

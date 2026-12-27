@@ -82,7 +82,7 @@ func loadReviewEvidence(ctx context.Context, cc *commonContext, opts reviewOptio
 		}
 		bundle, err = localcheck.Collect(ctx, localcheck.Options{
 			RepoDir: cc.RepoDir, BaseSHA: resolution.ResolvedBase, HeadSHA: resolution.ResolvedHead,
-			PolicySHA: policy, Image: opts.analysisImage, ProfilePath: opts.checksProfile,
+			PolicySHA: policy, Image: opts.analysisImage,
 			ArtifactsDir: artifacts, Runner: cc.GitRunner, Existing: existing,
 		})
 		if err != nil {
@@ -92,6 +92,9 @@ func loadReviewEvidence(ctx context.Context, cc *commonContext, opts reviewOptio
 			return nil, fmt.Errorf("retain collected evidence: %w", err)
 		}
 		fmt.Fprintf(os.Stderr, "[ocr] local evidence retained at %s\n", filepath.Join(artifacts, "evidence.json"))
+		if err := localcheck.RequireSourceChecks(bundle); err != nil {
+			return nil, err
+		}
 	} else {
 		raw, err := readEvidenceFile(ctx, cc.RepoDir, opts.evidencePath, evidence.MaxBytes)
 		if err != nil {
