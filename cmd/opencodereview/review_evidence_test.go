@@ -6,7 +6,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -21,6 +23,7 @@ import (
 	"github.com/alibaba/open-code-review/internal/diff"
 	"github.com/alibaba/open-code-review/internal/evidence"
 	"github.com/alibaba/open-code-review/internal/session"
+	"github.com/alibaba/open-code-review/internal/tool"
 )
 
 func evidenceReviewRepo(t *testing.T) string {
@@ -165,6 +168,75 @@ func TestReviewEvidenceRequiresCommittedInput(t *testing.T) {
 	}
 	if err == nil || !strings.Contains(err.Error(), "evidence") {
 		t.Fatalf("workspace evidence must be rejected: %v", err)
+	}
+}
+
+func TestReviewEvidenceAdmissionProtectsVerificationSelections(t *testing.T) {
+	repo := evidenceReviewRepo(t)
+	output := createReviewEvidence(t, repo, "example.go")
+	raw, err := os.ReadFile(output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundle, err := evidence.Load(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	denied := []string{"private/blocked.go", ".docker/config.json", ".aws/credentials", ".git-credentials"}
+	bundle.Checks[0].ID = "admission-check"
+	bundle.Checks[0].Details = "PRIVATE_OPERATOR_DETAILS"
+	bundle.Checks[0].Findings[0].Related = []evidence.Location{{Path: "helper.go", StartLine: 1, EndLine: 1}}
+	for _, path := range denied {
+		bundle.Checks[0].Findings = append(bundle.Checks[0].Findings, evidence.Finding{RuleID: "denied", Path: path, StartLine: 1, EndLine: 1, Level: "warning", Message: "DENIED_FINDING"})
+		bundle.Checks[0].Findings[0].Related = append(bundle.Checks[0].Findings[0].Related, evidence.Location{Path: path, StartLine: 1, EndLine: 1})
+	}
+	for _, path := range append([]string{"AGENTS.md"}, denied...) {
+		content := "Policy for " + path
+		hash := sha256.Sum256([]byte(content))
+		bundle.Documents = append(bundle.Documents, evidence.Document{Path: path, Revision: bundle.BaseSHA, SHA256: fmt.Sprintf("%x", hash), Content: content})
+	}
+	before := bundle.Digest()
+	if err := writeEvidenceBundle(t.Context(), bundle, output); err != nil {
+		t.Fatal(err)
+	}
+	cc := &commonContext{RepoDir: repo, Template: &template.Template{}, FileFilter: &rules.FileFilter{Exclude: []string{"private/**"}}}
+	opts := reviewOptions{from: "HEAD~1", to: "HEAD", evidencePath: output}
+	opts.localEvidence, err = loadReviewEvidence(t.Context(), cc, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := reviewInputArgs(cc, opts, nil)
+	if args.LocalEvidence != opts.evidenceBundle() || args.LocalEvidence == bundle {
+		t.Fatal("verification did not receive the isolated admitted bundle")
+	}
+	provider := &tool.EvidenceReadProvider{Bundle: args.LocalEvidence}
+	for _, selection := range []map[string]any{
+		{"catalog": true}, {"check_id": "admission-check"}, {"check_id": "admission-check", "finding_index": 0},
+		{"document_path": "AGENTS.md", "start_line": 1, "end_line": 1},
+	} {
+		content, err := provider.Execute(t.Context(), selection)
+		if err != nil {
+			t.Fatalf("allowed selection %v: %v", selection, err)
+		}
+		for _, secret := range append(denied, "DENIED_FINDING", "PRIVATE_OPERATOR_DETAILS") {
+			if strings.Contains(content, secret) {
+				t.Fatalf("selection %v leaked %q: %s", selection, secret, content)
+			}
+		}
+		if _, finding := selection["finding_index"]; finding && (!strings.Contains(content, "ANALYZER_EVIDENCE_SENTINEL") || !strings.Contains(content, "helper.go")) {
+			t.Fatalf("admitted canonical finding index lost content: %s", content)
+		}
+	}
+	for _, path := range denied {
+		if _, err := provider.Execute(t.Context(), map[string]any{"document_path": path, "start_line": 1, "end_line": 1}); err == nil {
+			t.Fatalf("retrieved denied document %q", path)
+		}
+	}
+	if _, err := provider.Execute(t.Context(), map[string]any{"check_id": "admission-check", "finding_index": 1}); err == nil {
+		t.Fatal("excluded findings remained addressable")
+	}
+	if bundle.Digest() != before || len(bundle.Documents) != len(denied)+1 || len(bundle.Checks[0].Findings) != len(denied)+1 {
+		t.Fatal("admission mutated the original evidence")
 	}
 }
 

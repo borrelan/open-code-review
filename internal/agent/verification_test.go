@@ -5,7 +5,9 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"github.com/alibaba/open-code-review/internal/behaviortask"
 	"github.com/alibaba/open-code-review/internal/diff"
 	"github.com/alibaba/open-code-review/internal/gitcmd"
 	"github.com/alibaba/open-code-review/internal/llm"
@@ -122,6 +124,45 @@ func TestVerificationCacheScope(t *testing.T) {
 	a.args.SealedInput.ResolvedHead = "dependency-only-change"
 	if fingerprint == a.ruleConfigSHA256() {
 		t.Fatal("changed dependency reused old verification")
+	}
+}
+
+func TestVerificationReadsAdmittedEvidenceIndices(t *testing.T) {
+	repo := initPreviewRepo(t)
+	access, err := tool.NewComparisonCodeAccess(tool.RevisionReader(repo, "HEAD", gitcmd.New(1)), tool.RevisionReader(repo, "", gitcmd.New(1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundle := testLocalEvidence(t, "VISIBLE_VERIFICATION_EVIDENCE")
+	admitted := bundle.FilterPaths(func(path string) bool {
+		return behaviortask.IsAuthorizedSourcePath(path, []string{"other.go"})
+	})
+	a := &Agent{args: Args{LocalEvidence: admitted, VerificationAccess: access}}
+	call := func(args string) (string, bool) {
+		return a.verificationRead(t.Context(), llm.ToolCall{Function: llm.FunctionCall{Name: "evidence_read", Arguments: args}})
+	}
+	catalog, ok := call(`{"catalog":true}`)
+	if !ok || strings.Contains(catalog, "other.go") {
+		t.Fatalf("catalog: %q %t", catalog, ok)
+	}
+	var page struct {
+		Items []struct {
+			CheckID string `json:"check_id"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal([]byte(catalog), &page); err != nil || len(page.Items) != 1 || page.Items[0].CheckID == "" {
+		t.Fatalf("catalog discovery: %s %v", catalog, err)
+	}
+	selection := fmt.Sprintf(`{"check_id":%q,"finding_index":0}`, page.Items[0].CheckID)
+	first, ok := call(selection)
+	if !ok || !strings.Contains(first, "VISIBLE_VERIFICATION_EVIDENCE") || strings.Contains(first, "OTHER_FILE_SENTINEL") {
+		t.Fatalf("canonical finding read: %q %t", first, ok)
+	}
+	if cached, ok := call(selection); !ok || cached != first {
+		t.Fatal("cached verification changed the admitted finding index")
+	}
+	if result, ok := call(fmt.Sprintf(`{"check_id":%q,"finding_index":1}`, page.Items[0].CheckID)); ok || result != "" {
+		t.Fatal("verification retrieved an excluded finding")
 	}
 }
 
