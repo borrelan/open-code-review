@@ -768,7 +768,7 @@ func (a *Agent) dispatchSubtasks(ctx context.Context) ([]model.LlmComment, error
 	}
 
 	sem := make(chan struct{}, concurrency)
-	timeout := time.Duration(a.args.ConcurrentTaskTimeout) * time.Minute * time.Duration(a.args.Template.ReviewRounds())
+	timeout := time.Duration(a.args.ConcurrentTaskTimeout) * time.Minute * time.Duration(a.reviewRounds())
 
 	var dispatched int64
 dispatchLoop:
@@ -1070,6 +1070,13 @@ func countDispatchable(diffs []model.Diff) int64 {
 	return n
 }
 
+func (a *Agent) reviewRounds() int {
+	if a.args.Quick {
+		return 1
+	}
+	return a.args.Template.ReviewRounds()
+}
+
 func (a *Agent) reviewMode() string {
 	if a.args.ReviewMode != "" {
 		return a.args.ReviewMode
@@ -1241,7 +1248,7 @@ func (a *Agent) ruleConfigSHA256() string {
 		// Hash the effective review instructions, independent of execution
 		// settings such as concurrency or the model's context capacity.
 		fields = append(fields, "completion_policy", "per_path_assessments_v5",
-			"rounds", strconv.Itoa(tpl.ReviewRounds()))
+			"rounds", strconv.Itoa(a.reviewRounds()))
 		for _, task := range []*template.LlmConversation{&tpl.MainTask, tpl.PlanTask, filter} {
 			// Conversation fields contain only strings and slices of strings or messages.
 			encoded, _ := json.Marshal(task)
@@ -1725,7 +1732,7 @@ func (a *Agent) executeGroupSubtask(ctx context.Context, g FileGroup) (bool, *su
 		return false, nil, errMainTaskEmpty
 	}
 
-	maxRounds := a.args.Template.ReviewRounds()
+	maxRounds := a.reviewRounds()
 	var reads *reviewtask.ReadSnapshot
 	mode := a.reviewMode()
 	sealed := a.args.SealedInput
@@ -2206,7 +2213,9 @@ func (a *Agent) filterGroupRound(ctx context.Context, g FileGroup, from, baselin
 	var candidates []filterCandidate
 	source := a.args.CommentCollector
 	if a.args.Quick {
+		// Confirmed offsets never address the pending queue.
 		source = a.pending
+		from, baseline = nil, nil
 	}
 	hasNew := false
 	for _, d := range g.Diffs {
@@ -2388,14 +2397,22 @@ func (a *Agent) filterGroupRound(ctx context.Context, g FileGroup, from, baselin
 				if rows != nil {
 					audit, _ := json.Marshal(rows)
 					rec.AddToolResult("verify_findings", calls[0].Function.Arguments, string(audit))
+					consumed := make(map[string]map[int]struct{})
 					for i, row := range rows {
 						cm := candidateComments[i]
+						if consumed[cm.Path] == nil {
+							consumed[cm.Path] = make(map[int]struct{})
+						}
+						consumed[cm.Path][candidates[i].pathIdx] = struct{}{}
 						switch row.Decision {
 						case "verified":
 							a.args.CommentCollector.Add(candidates[i].cm)
 						case "unresolved":
 							a.recordWarning("investigation_needed", cm.Path, row.Reason)
 						}
+					}
+					for path, indices := range consumed {
+						a.pending.RemoveByPathAndIndices(path, indices)
 					}
 					return true
 				}

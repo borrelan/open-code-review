@@ -1437,6 +1437,62 @@ func TestResolveConflictingFindings(t *testing.T) {
 	}
 }
 
+func TestQuickRoundAndPendingBatches(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	tpl := budgetAgentTestTemplate()
+	tpl.MaxReviewRounds = 2
+	tpl.ApplyQuickScope()
+	g := FileGroup{Diffs: []model.Diff{{NewPath: "x.go", OldPath: "x.go", Diff: "@@ -1 +1 @@\n-return n <= 10\n+return n < 10"}}}
+	done := agentTaskDoneResponse()
+	done.Choices[0].Message.ToolCalls[0].Function.Arguments = `{"state":"DONE","assessments":[{"path":"x.go","assessment":"checked boundary"}]}`
+	decision := func(rows string) *llm.ChatResponse {
+		resp := agentTaskDoneResponse()
+		resp.Choices[0].Message.ToolCalls[0].Function = llm.FunctionCall{Name: "verify_findings", Arguments: `{"decisions":[` + rows + `]}`}
+		return resp
+	}
+	const verified = `{"id":"c-0","decision":"verified","reason":"boundary changed","change":"+return n < 10","witness":"return n <= 10"}`
+	first := decision(verified + `,{"id":"c-1","decision":"disproven","reason":"guard present"},{"id":"c-2","decision":"unresolved","reason":"missing caller"}`)
+	for _, mode := range []string{"execution", "sequential batches"} {
+		t.Run(mode, func(t *testing.T) {
+			client := &fakeAgentClient{responses: []*llm.ChatResponse{done, first, done, first}}
+			a := New(Args{Quick: true, ScopedGroups: true, Template: tpl, LLMClient: client,
+				ReviewMode: session.ReviewModeRange, SealedInput: &diff.InputResolution{ResolvedHead: strings.Repeat("a", 40)},
+				MainToolDefs: []llm.ToolDef{{Type: "function", Function: llm.FunctionDef{Name: "task_done"}}}})
+			t.Cleanup(func() { _ = a.Session().Finalize() })
+			for _, claim := range []string{"supported", "rejected", "open"} {
+				a.pending.Add(model.LlmComment{Path: "x.go", Content: claim})
+			}
+			if mode == "execution" {
+				ok, stop, err := a.executeGroupSubtask(t.Context(), g)
+				got := a.args.CommentCollector.Comments()
+				if err != nil || !ok || stop != nil || client.calls != 2 || len(got) != 1 || got[0].Content != "supported" || tpl.ReviewRounds() != 2 {
+					t.Fatalf("ok=%v stop=%v err=%v calls=%d comments=%v", ok, stop, err, client.calls, got)
+				}
+				return
+			}
+			client.responses = []*llm.ChatResponse{first, decision(verified)}
+			a.pending.Add(model.LlmComment{Path: "other.go", Content: "unrelated"})
+			a.args.CommentCollector.Add(model.LlmComment{Path: "x.go", Content: "prior"})
+			verify := func() bool {
+				counts := map[string]int{"x.go": a.args.CommentCollector.Snapshot()}
+				return a.filterGroupRound(t.Context(), g, counts, counts, "", "", nil, false)
+			}
+			if !verify() {
+				t.Fatal("confirmed offset hid pending candidates")
+			}
+			a.pending.Add(model.LlmComment{Path: "x.go", Content: "fresh"})
+			if !verify() || !verify() || client.calls != 2 {
+				t.Fatalf("expected one verification per nonempty batch, got %d", client.calls)
+			}
+			got := a.args.CommentCollector.Comments()
+			left := a.pending.Comments()
+			if len(got) != 3 || got[0].Content != "prior" || got[1].Content != "supported" || got[2].Content != "fresh" || len(left) != 1 || left[0].Path != "other.go" {
+				t.Fatalf("confirmed=%v pending=%v", got, left)
+			}
+		})
+	}
+}
+
 func TestRevisionReuse(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("OCR_HOME", dir)
