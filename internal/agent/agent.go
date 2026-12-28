@@ -2628,11 +2628,11 @@ func parseFilterDecision(calls []llm.ToolCall, text string, total int, scoped bo
 	if indices != nil {
 		return indices, ""
 	}
+	if scoped {
+		return nil, missingDecision
+	}
 	var ids []string
 	if json.Unmarshal([]byte(llmloop.StripMarkdownFences(text)), &ids) != nil || ids == nil {
-		if scoped && len(calls) == 0 {
-			return nil, missingDecision
-		}
 		return nil, ""
 	}
 	indices = make(map[int]struct{})

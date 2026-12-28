@@ -937,6 +937,54 @@ func TestValidateScanOptions_RejectsWholeRepoScopeMismatch(t *testing.T) {
 	}
 }
 
+func TestRetryRangesAcrossManifestCycles(t *testing.T) {
+	for _, tc := range []struct {
+		name, fingerprint string
+		restart, fresh    bool
+		old, current      int
+	}{
+		{"same manifest", "first", false, false, 4, 8},
+		{"changed manifest", "second", false, false, 0, 0},
+		{"restart without reads", "second", true, false, 0, 0},
+		{"restart with fresh current only", "second", true, true, 0, 12},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &ResumeState{SessionID: "parent"}
+			apply := func(record any) {
+				t.Helper()
+				if err := s.applyResumeLine(mustJSON(t, record)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			end := func(fp string) {
+				m := &RunManifest{SchemaVersion: ManifestSchemaVersion, Operation: OperationReview, Input: ManifestInput{Mode: InputModeRange, ResolvedHead: "head"}}
+				m.Coverage.Failed = []CoverageItem{{Path: "a.go", Fingerprint: fp}}
+				apply(resumeRecord{Type: "session_end", SessionID: "parent", RunManifest: m})
+			}
+			read := func(args string) {
+				apply(map[string]any{"type": "tool_call", "sessionId": "parent", "taskType": MainTask, "tool_name": "file_read", "arguments": args, "ok": true})
+			}
+			read(`{"file_path":"a.go","side":"old","end_line":4}`)
+			read(`{"file_path":"a.go","end_line":8}`)
+			end("first")
+			if tc.restart {
+				apply(resumeRecord{Type: "session_start", SessionID: "parent"})
+				if s.Closed || s.Manifest != nil {
+					t.Fatal("new cycle inherited a completed manifest before session_end")
+				}
+			}
+			if tc.fresh {
+				read(`{"file_path":"a.go","end_line":12}`)
+			}
+			end(tc.fingerprint)
+			old, current := s.RetryRanges("a.go", tc.fingerprint)
+			if old.End != tc.old || current.End != tc.current {
+				t.Fatalf("got ranges %v %v, want ends %d %d", old, current, tc.old, tc.current)
+			}
+		})
+	}
+}
+
 func TestRetryRangesOnlyForFailedPinnedItems(t *testing.T) {
 	const path = "a,b.go"
 	for _, tc := range []string{"range", "commit", "workspace", "unclosed", "wrong-session", "completed", "stale", "wrong-path", "empty-head", "missing-manifest", "bad-schema"} {

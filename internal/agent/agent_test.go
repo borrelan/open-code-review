@@ -1385,14 +1385,19 @@ func TestScopedFilterDecision(t *testing.T) {
 		{"invalid JSON", reject, "{", "[]", -1},
 		{"null text", "", "", "null", -1},
 		{"text with invalid id", "", "", `["c-1","c--1"]`, -1},
-		{"text compatibility", "", "", `["c-1"]`, 1},
+		{"bare text removal", "", "", `["c-1"]`, -1},
+		{"bare text approval", "", "", "[]", -1},
+		{"fenced text removal", "", "", "```json\n[\"c-1\"]\n```", -1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls []llm.ToolCall
 			if tc.tool != "" {
 				calls = []llm.ToolCall{{Function: llm.FunctionCall{Name: tc.tool, Arguments: tc.args}}}
 			}
-			got, _ := parseFilterDecision(calls, tc.text, 2, true)
+			got, correction := parseFilterDecision(calls, tc.text, 2, true)
+			if len(calls) == 0 && correction != missingDecision {
+				t.Fatalf("expected explicit decision correction, got %q", correction)
+			}
 			_, last := got[1]
 			if (tc.want < 0) != (got == nil) || tc.want >= 0 && (len(got) != tc.want || last != (tc.want == 1)) {
 				t.Fatalf("unexpected decision: %#v", got)

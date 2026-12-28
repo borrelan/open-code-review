@@ -270,6 +270,9 @@ func (s *ResumeState) retainFailedReads(rec resumeRecord) {
 	s.retryReads = make(map[string]retryFileReads)
 	for _, item := range m.Coverage.Failed {
 		if pair, ok := reads[item.Path]; ok && item.Fingerprint != "" {
+			if pair.fingerprint != "" && pair.fingerprint != item.Fingerprint {
+				continue
+			}
 			pair.fingerprint = item.Fingerprint
 			s.retryReads[item.Path] = pair
 		}
@@ -277,6 +280,11 @@ func (s *ResumeState) retainFailedReads(rec resumeRecord) {
 }
 
 func (s *ResumeState) applySessionStart(rec resumeRecord) {
+	// A new cycle must collect its own reads, even if only one side is read.
+	s.retryReads = nil
+	s.Closed = false
+	s.Manifest = nil
+	s.reusable = nil
 	if rec.SessionID != "" {
 		s.SessionID = rec.SessionID
 	}
