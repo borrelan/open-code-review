@@ -19,6 +19,7 @@ type indexGroup struct {
 }
 
 type groupingAnalysis struct {
+	quick      bool
 	files      []model.Diff
 	profiles   []fileProfile
 	edges      []affinityEdge
@@ -91,6 +92,42 @@ func (a *groupingAnalysis) localGroups(tpl template.Template, churn int64) ([]in
 		}
 		p.join(edge.left, edge.right, a.limit, nil)
 	}
+	// Beyond graph capacity there are no affinity edges. Preserve an
+	// explicit per-file policy, but do not turn a failed global partition
+	// into one full model conversation per file. validate still checks
+	// rendered prompts and owns the final split.
+	byDirectory := n > maxEvidenceFiles && strategy == template.GroupingViaLLM
+	if byDirectory {
+		last := make(map[string]int)
+		for id, info := range a.profiles {
+			if previous, ok := last[info.dir]; ok {
+				p.join(previous, id, a.limit, nil)
+			}
+			last[info.dir] = id
+		}
+	}
+	// Fill the tightest open batch first. Visit each affinity cluster once,
+	// even when its members are scattered across the sorted change list.
+	if a.quick && strategy == template.GroupingViaLLM {
+		var open [maxFilesPerGroup + 1]*cluster
+		for i, c := range p {
+			if c.ids[0] != i {
+				continue
+			}
+			for space := len(c.ids); space <= maxFilesPerGroup; space++ {
+				prev := open[space]
+				if prev == nil || !fitsGroup(len(prev.ids)+len(c.ids), prev.tokens+c.tokens, a.limit) {
+					continue
+				}
+				p.join(prev.ids[0], i, a.limit, nil)
+				open[space] = nil
+				break
+			}
+			if spare := maxFilesPerGroup - len(p[i].ids); spare > 0 {
+				open[spare] = p[i]
+			}
+		}
+	}
 	var groups []indexGroup
 	for id, group := range p {
 		if group.ids[0] != id {
@@ -99,6 +136,10 @@ func (a *groupingAnalysis) localGroups(tpl template.Template, churn int64) ([]in
 		label := "related changes"
 		if len(group.ids) == 1 {
 			label = a.files[id].NewPath
+		} else if a.quick {
+			label = "changed hunks"
+		} else if byDirectory {
+			label = "same directory"
 		}
 		groups = append(groups, indexGroup{label, group.ids})
 	}

@@ -5,6 +5,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,7 +18,9 @@ import (
 	"github.com/alibaba/open-code-review/internal/config/template"
 	"github.com/alibaba/open-code-review/internal/config/toolsconfig"
 	"github.com/alibaba/open-code-review/internal/llm"
+	"github.com/alibaba/open-code-review/internal/llmloop"
 	"github.com/alibaba/open-code-review/internal/session"
+	"github.com/alibaba/open-code-review/internal/tool"
 )
 
 func TestComparisonToolsReachModelAndManifest(test *testing.T) {
@@ -77,14 +80,18 @@ func TestComparisonToolsReachModelAndManifest(test *testing.T) {
 				}
 			}
 		}
-		response := `{"id":"done","object":"chat.completion","model":"test-model","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":"","tool_calls":[{"id":"done","type":"function","function":{"name":"task_done","arguments":"{\"state\":\"DONE\"}"}}]}}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`
+		writer.Header().Set("Content-Type", "application/json")
+		response := fmt.Sprintf(`{"id":"done","object":"chat.completion","model":"test-model","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":"","tool_calls":[{"id":"done","type":"function","function":{"name":"task_done","arguments":%q}}]}}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`, fixtureDoneArgs("version.go"))
 		if len(body.Tools) == 0 {
 			response = `{"id":"plan","object":"chat.completion","model":"test-model","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Inspect the changed file."}}]}`
 		} else if !called {
 			called = true
-			response = `{"id":"read","object":"chat.completion","model":"test-model","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":"","tool_calls":[{"id":"old-read","type":"function","function":{"name":"file_read","arguments":"{\"file_path\":\"version.go\",\"side\":\"old\"}"}},{"id":"old-search","type":"function","function":{"name":"code_search","arguments":"{\"search_text\":\"old-marker\",\"side\":\"old\"}"}},{"id":"old-find","type":"function","function":{"name":"file_find","arguments":"{\"query_name\":\"version.go\",\"side\":\"old\"}"}}]}}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`
+			sendWorkspaceToolCalls(test, writer,
+				workspaceToolCall("old-read", "file_read", `{"file_path":"version.go","side":"old"}`),
+				workspaceToolCall("old-search", "code_search", `{"search_text":"old-marker","side":"old"}`),
+				workspaceToolCall("old-find", "file_find", `{"query_name":"version.go","side":"old"}`))
+			return
 		}
-		writer.Header().Set("Content-Type", "application/json")
 		if _, err := writer.Write([]byte(response)); err != nil {
 			test.Error(err)
 		}
@@ -268,7 +275,11 @@ func TestCommandsUseTaskToolBindings(test *testing.T) {
 				requests = append(requests, body.Tools)
 				mutex.Unlock()
 				writer.Header().Set("Content-Type", "application/json")
-				response := `{"id":"response","object":"chat.completion","model":"test-model","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":"","tool_calls":[{"id":"done","type":"function","function":{"name":"task_done","arguments":"{\"state\":\"DONE\"}"}}]}}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`
+				doneArgs := `{"state":"DONE"}`
+				if mode == "review" {
+					doneArgs = fixtureDoneArgs("sample.go")
+				}
+				response := fmt.Sprintf(`{"id":"response","object":"chat.completion","model":"test-model","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":"","tool_calls":[{"id":"done","type":"function","function":{"name":"task_done","arguments":%q}}]}}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`, doneArgs)
 				if len(body.Tools) == 0 {
 					response = `{"id":"plan","object":"chat.completion","model":"test-model","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Summary: inspect the file\n\nIssues\n\n(none)"}}]}`
 				}
@@ -307,6 +318,8 @@ func TestCommandsUseTaskToolBindings(test *testing.T) {
 			want := []string{"task_done", "code_comment", "code_search", "file_read", "file_read_diff", "file_find"}
 			if mode == "scan" {
 				want = []string{"task_done", "code_comment", "code_search", "file_read", "file_find"}
+			} else if tool.ASTSearchAvailable(repo) {
+				want = []string{"task_done", "code_comment", "code_search", "ast_search", "file_read", "file_read_diff", "file_find"}
 			}
 			mutex.Lock()
 			defer mutex.Unlock()
@@ -331,6 +344,21 @@ func TestCommandsUseTaskToolBindings(test *testing.T) {
 					base, err = toolsconfig.WithSnapshotSides(base)
 					if err != nil {
 						test.Fatal(err)
+					}
+					base = llmloop.ReviewTools(base, true)
+					// Review alone extends the first tool with the scoped completion contract.
+					done := &base[0].Function
+					done.Description += " For scoped review groups, DONE requires assessments for every selected path. Submit it once, after receiving all requested evidence. Only code_comment may accompany it; FAILED remains available when review cannot complete."
+					props := done.Parameters["properties"].(map[string]any)
+					props["state"].(map[string]any)["description"] = "Supply explicit DONE with assessments for all selected paths, or FAILED if unable to complete."
+					props["assessments"] = map[string]any{
+						"type":        "array",
+						"description": "For a scoped review group, attest exactly once per selected path with a short specific review disposition. Do not claim completion for unreviewed changes.",
+						"items": map[string]any{
+							"type":       "object",
+							"properties": map[string]any{"path": map[string]any{"type": "string"}, "assessment": map[string]any{"type": "string", "minLength": 1}},
+							"required":   []string{"path", "assessment"}, "additionalProperties": false,
+						},
 					}
 				}
 				baseJSON, _ := json.Marshal(base)
@@ -426,8 +454,8 @@ func TestLoadToolDefsFromTaskTemplates(test *testing.T) {
 		selection []string
 		want      []string
 	}{
-		{"review main", reviewTemplate.MainTask.Tools, []string{"task_done", "code_comment", "code_search", "file_read", "file_read_diff", "file_find"}},
-		{"review plan references", reviewTemplate.PlanTask.ToolReferences, []string{"code_search", "file_read", "file_read_diff", "file_find"}},
+		{"review main", reviewTemplate.MainTask.Tools, []string{"task_done", "code_comment", "code_search", "ast_search", "evidence_read", "file_read", "file_read_diff", "file_find"}},
+		{"review plan references", reviewTemplate.PlanTask.ToolReferences, []string{"code_search", "ast_search", "evidence_read", "file_read", "file_read_diff", "file_find"}},
 		{"review plan calls", reviewTemplate.PlanTask.Tools, nil},
 		{"scan main", scanTemplate.MainTask.Tools, []string{"task_done", "code_comment", "code_search", "file_read", "file_find"}},
 		{"scan plan calls", scanTemplate.PlanTask.Tools, nil},

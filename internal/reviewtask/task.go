@@ -11,9 +11,12 @@ import (
 	"github.com/alibaba/open-code-review/internal/model"
 	"github.com/alibaba/open-code-review/internal/session"
 	"github.com/alibaba/open-code-review/internal/tool"
+	"maps"
 )
 
 type Deps struct {
+	Quick             bool
+	ScopedGroups      bool
 	LLMClient         llm.LLMClient
 	Model             string
 	Template          template.Template
@@ -63,15 +66,39 @@ type Deps struct {
 
 type Runner struct {
 	*llmloop.Runner
-	deps              Deps
-	toolFailureStreak toolFailureStreakState
+	deps               Deps
+	toolFailureStreak  toolFailureStreakState
+	assessmentsEnabled bool
 }
 
 func NewRunner(deps Deps) *Runner {
-	runner := &Runner{deps: deps}
+	defs, assessmentsEnabled := assessmentToolDefs(deps.MainToolDefs, deps.ScopedGroups, deps.Quick)
+	deps.MainToolDefs = defs
+	finalInstructions := "Your review budget is exhausted. This is your FINAL round. You may ONLY:\n" +
+		"- Call code_comment to submit any findings you have identified but not yet reported.\n" +
+		"- Call task_done if you have nothing more to report.\n" +
+		"No other tools are available. Do not attempt further analysis."
+	if assessmentsEnabled {
+		finalInstructions = "FINAL round. Submit any outstanding verified findings with code_comment if available. " +
+			"Always finish with task_done in the same response, even when reporting findings. " +
+			"Use DONE only after reviewing every selected path, with one specific entry per path in assessments. " +
+			"Use FAILED if coverage is incomplete. Do not investigate further."
+	}
+	runner := &Runner{deps: deps, assessmentsEnabled: assessmentsEnabled}
 	messages := make([]llmloop.MessageTemplate, 0, len(deps.Template.MemoryCompressionTask.Messages))
 	for _, message := range deps.Template.MemoryCompressionTask.Messages {
 		messages = append(messages, llmloop.MessageTemplate{Role: message.Role, Content: message.Content})
+	}
+	var bind func(context.Context, []llm.ToolDef) []llm.ToolDef
+	if deps.Quick && assessmentsEnabled {
+		bind = func(ctx context.Context, tools []llm.ToolDef) []llm.ToolDef {
+			paths, _ := ctx.Value(assessmentPathsKey{}).([]string)
+			if len(paths) == 0 {
+				return tools
+			}
+			bound, _ := assessmentToolDefs(tools, true, true, paths...)
+			return bound
+		}
 	}
 	runner.Runner = llmloop.NewRunner(llmloop.Deps{
 		LLMClient:       deps.LLMClient,
@@ -80,20 +107,25 @@ func NewRunner(deps Deps) *Runner {
 		NewRequestMeta:  deps.NewRequestMeta,
 		MaxTokensBudget: deps.MaxTokensBudget,
 	}, llmloop.Task{
-		ToolDefs: deps.MainToolDefs,
+		BindTools: bind,
+		ToolDefs:  llmloop.ReviewTools(deps.MainToolDefs, assessmentsEnabled),
 		ExecuteTool: func(ctx context.Context, key string, call llm.ToolCall, record *session.TaskRecord, thinking string) llmloop.ToolOutcome {
 			checkpoint := runner.executeToolCall(ctx, key, call, record, thinking)
+			content := checkpoint.Data
 			action := llmloop.Continue
 			if checkpoint.Failed {
 				action = llmloop.Fail
 			} else if checkpoint.Completed {
 				action = llmloop.Complete
-			}
-			content := checkpoint.Data
-			if action == llmloop.Complete {
 				content = "Task completed successfully."
+				if paths, _ := ctx.Value(assessmentPathsKey{}).([]string); len(paths) > 0 {
+					action = llmloop.CompleteReview
+					content = "Review this batch's tool results, correct any errors and submit task_done once with all assessments. Do not repeat accepted comments."
+				}
+			} else if checkpoint.CommentAccepted {
+				action = llmloop.CommentAccepted
 			}
-			return llmloop.ToolOutcome{Content: content, Action: action}
+			return llmloop.ToolOutcome{Content: content, Action: action, Receipt: checkpoint.Receipt, ObservedRead: checkpoint.ObservedRead}
 		},
 		MaxRounds:            deps.Template.MaxToolRequestTimes,
 		MaxContextTokens:     deps.Template.MaxTokens,
@@ -104,16 +136,79 @@ func NewRunner(deps Deps) *Runner {
 			SummaryTemplate: "\n\n<previous_review_summary>\n{{summary}}\n</previous_review_summary>",
 		},
 		Grace: llmloop.GracePolicy{
-			Tools: graceRoundToolDefs(deps.MainToolDefs),
-			Messages: []llm.Message{llm.NewTextMessage("user",
-				"Your review budget is exhausted. This is your FINAL round. You may ONLY:\n"+
-					"- Call code_comment to submit any findings you have identified but not yet reported.\n"+
-					"- Call task_done if you have nothing more to report.\n"+
-					"No other tools are available. Do not attempt further analysis.")},
+			Tools:    graceRoundToolDefs(deps.MainToolDefs),
+			Messages: []llm.Message{llm.NewTextMessage("user", finalInstructions)},
 		},
 	})
 	return runner
 }
+
+// MaxQuestionChars bounds one follow-up question across the prompt, schema and validator.
+const MaxQuestionChars = 512
+
+func assessmentToolDefs(defs []llm.ToolDef, scoped, quick bool, paths ...string) ([]llm.ToolDef, bool) {
+	if !scoped {
+		return defs, false
+	}
+	out := append([]llm.ToolDef(nil), defs...)
+	enabled := false
+	for i := range out {
+		if out[i].Type != "function" || out[i].Function.Name != "task_done" {
+			continue
+		}
+		enabled = true
+		params := maps.Clone(out[i].Function.Parameters)
+		if params == nil {
+			params = map[string]any{"type": "object"}
+		}
+		properties, _ := params["properties"].(map[string]any)
+		properties = maps.Clone(properties)
+		if properties == nil {
+			properties = make(map[string]any)
+		}
+		if state, ok := properties["state"].(map[string]any); ok && state != nil {
+			state = maps.Clone(state)
+			state["description"] = "Supply explicit DONE with assessments for all selected paths, or FAILED if unable to complete."
+			properties["state"] = state
+		}
+		fields := map[string]any{
+			"path":       map[string]any{"type": "string"},
+			"assessment": map[string]any{"type": "string", "minLength": 1},
+		}
+		if quick {
+			fields["question"] = map[string]any{"type": "string", "minLength": 1, "maxLength": MaxQuestionChars, "description": "Optional unresolved material question for a deeper review. Omit when settled."}
+		}
+		assessment := map[string]any{
+			"type":        "array",
+			"description": "For a scoped review group, attest exactly once per selected path with a short specific review disposition. Do not claim completion for unreviewed changes.",
+			"items": map[string]any{
+				"type":                 "object",
+				"properties":           fields,
+				"required":             []string{"path", "assessment"},
+				"additionalProperties": false,
+			},
+		}
+		if len(paths) > 0 {
+			fields["path"] = map[string]any{"type": "string", "enum": paths}
+			assessment["minItems"] = len(paths)
+			assessment["maxItems"] = len(paths)
+		}
+		properties["assessments"] = assessment
+		params["properties"] = properties
+		out[i].Function.Parameters = params
+		out[i].Function.RawDefinition = nil
+		if quick {
+			out[i].Function.Description = "Finish this group once. DONE requires one assessment for each allowed path. Include optional questions within their assessment. FAILED signals incomplete coverage."
+			continue
+		}
+		out[i].Function.Description += " For scoped review groups, DONE requires assessments for every selected path. Submit it once, after receiving all requested evidence. Only code_comment may accompany it; FAILED remains available when review cannot complete."
+	}
+	return out, enabled
+}
+
+// RequiresAssessments reports whether scoped completion needs a disposition
+// for every selected path, even if some already have inline findings.
+func (r *Runner) RequiresAssessments() bool { return r.assessmentsEnabled }
 
 func (r *Runner) RunMainTask(ctx context.Context, messages []llm.Message, taskKey string) (bool, llmloop.MainLoopStop, error) {
 	result, err := r.Run(ctx, messages, taskKey)

@@ -46,6 +46,9 @@ type ResumeState struct {
 	// built on first use by ReusableItem. Reuse is decided on one goroutine
 	// before any dispatch begins, so this needs no lock.
 	reusable map[string]bool
+	// Last range per side, indexed by exact path while loading and
+	// restricted to failed manifest fingerprints before dispatch.
+	retryReads map[string]retryFileReads
 }
 
 // ResumeItem is a completed file-level checkpoint, keyed by diff fingerprint.
@@ -55,6 +58,62 @@ type ResumeItem struct {
 	NewPath     string
 	Fingerprint string
 	Comments    []model.LlmComment
+	Questions   []string
+}
+
+// RetryRange is a locator, never a result or a coverage checkpoint.
+type RetryRange struct {
+	Start int `json:"start_line"`
+	End   int `json:"end_line"`
+}
+
+type retryFileReads struct {
+	old, current RetryRange
+	fingerprint  string
+}
+
+func (s *ResumeState) indexRead(line []byte) {
+	var call struct {
+		Task      TaskType `json:"taskType"`
+		Name      string   `json:"tool_name"`
+		Arguments string   `json:"arguments"`
+		OK        bool     `json:"ok"`
+	}
+	if json.Unmarshal(line, &call) != nil || call.Task != MainTask || call.Name != "file_read" || !call.OK {
+		return
+	}
+	var args struct {
+		RetryRange
+		Path string `json:"file_path"`
+		Side string `json:"side"`
+	}
+	if json.Unmarshal([]byte(call.Arguments), &args) != nil || args.Path == "" || args.Start < 0 || args.End < max(1, args.Start) {
+		return
+	}
+	pair := s.retryReads[args.Path]
+	switch args.Side {
+	case "old":
+		pair.old = args.RetryRange
+	case "new", "":
+		pair.current = args.RetryRange
+	default:
+		return
+	}
+	if s.retryReads == nil {
+		s.retryReads = make(map[string]retryFileReads)
+	}
+	s.retryReads[args.Path] = pair
+}
+
+// RetryRanges is read-only during concurrent group dispatch. The caller
+// must still authorize each read against the current pinned comparison.
+func (s *ResumeState) RetryRanges(path, fingerprint string) (old, current RetryRange) {
+	if s != nil && s.Closed && fingerprint != "" {
+		if pair := s.retryReads[path]; pair.fingerprint == fingerprint {
+			return pair.old, pair.current
+		}
+	}
+	return
 }
 
 type resumeRecord struct {
@@ -75,6 +134,7 @@ type resumeRecord struct {
 	SourceSessionID string             `json:"sourceSessionId"`
 	Error           string             `json:"error"`
 	Comments        []model.LlmComment `json:"comments"`
+	Questions       []string           `json:"questions,omitempty"`
 	RunManifest     *RunManifest       `json:"run_manifest"`
 }
 
@@ -161,6 +221,10 @@ func (s *ResumeState) applyResumeLine(line []byte) error {
 	switch rec.Type {
 	case "session_start":
 		s.applySessionStart(rec)
+	case "tool_call":
+		if !s.Closed && rec.SessionID != "" && rec.SessionID == s.SessionID {
+			s.indexRead(line)
+		}
 	case "review_item_done", "review_item_reused":
 		if rec.Fingerprint == "" {
 			return nil
@@ -175,6 +239,7 @@ func (s *ResumeState) applyResumeLine(line []byte) error {
 			NewPath:     rec.NewPath,
 			Fingerprint: rec.Fingerprint,
 			Comments:    copyLlmComments(rec.Comments),
+			Questions:   rec.Questions,
 		}
 	case "review_item_failed":
 		if rec.Fingerprint != "" {
@@ -187,11 +252,39 @@ func (s *ResumeState) applyResumeLine(line []byte) error {
 		if rec.RunManifest != nil {
 			s.Manifest = rec.RunManifest
 		}
+		s.retainFailedReads(rec)
 	}
 	return nil
 }
 
+func (s *ResumeState) retainFailedReads(rec resumeRecord) {
+	reads := s.retryReads
+	s.retryReads = nil
+	m := rec.RunManifest
+	if len(reads) == 0 || rec.SessionID != s.SessionID || m == nil || m.SchemaVersion != ManifestSchemaVersion || m.Operation != OperationReview {
+		return
+	}
+	if m.Input.ResolvedHead == "" || (m.Input.Mode != InputModeRange && m.Input.Mode != InputModeCommit) {
+		return
+	}
+	s.retryReads = make(map[string]retryFileReads)
+	for _, item := range m.Coverage.Failed {
+		if pair, ok := reads[item.Path]; ok && item.Fingerprint != "" {
+			if pair.fingerprint != "" && pair.fingerprint != item.Fingerprint {
+				continue
+			}
+			pair.fingerprint = item.Fingerprint
+			s.retryReads[item.Path] = pair
+		}
+	}
+}
+
 func (s *ResumeState) applySessionStart(rec resumeRecord) {
+	// A new cycle must collect its own reads, even if only one side is read.
+	s.retryReads = nil
+	s.Closed = false
+	s.Manifest = nil
+	s.reusable = nil
 	if rec.SessionID != "" {
 		s.SessionID = rec.SessionID
 	}
@@ -230,6 +323,7 @@ func (s *ResumeState) Item(fingerprint string) (ResumeItem, bool) {
 		return ResumeItem{}, false
 	}
 	item.Comments = copyLlmComments(item.Comments)
+	item.Questions = append([]string(nil), item.Questions...)
 	return item, true
 }
 

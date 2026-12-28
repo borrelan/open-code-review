@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -302,6 +303,10 @@ func (r *Runner) runMainTask(ctx context.Context, messages []llm.Message, taskKe
 	ctx = llm.ContextWithSessionKey(ctx,
 		llm.SessionTaskKey(r.deps.Session.SessionID, string(r.task.MainTaskType), taskKey))
 
+	defs := r.task.ToolDefs
+	if bind := r.task.BindTools; bind != nil {
+		defs = bind(ctx, defs)
+	}
 	toolReqCount := r.task.MaxRounds
 	const maxConsecutiveEmptyRounds = 3
 	consecutiveEmptyRounds := 0
@@ -347,7 +352,7 @@ func (r *Runner) runMainTask(ctx context.Context, messages []llm.Message, taskKe
 		request := llm.ChatRequest{
 			Model:     r.deps.Model,
 			Messages:  messages,
-			Tools:     r.task.ToolDefs,
+			Tools:     defs,
 			MaxTokens: r.task.MaxCompletionTokens,
 			SessionID: sessionID,
 		}
@@ -369,6 +374,7 @@ func (r *Runner) runMainTask(ctx context.Context, messages []llm.Message, taskKe
 		}
 		started = true
 		rec.SetResponse(resp, duration)
+		st.prefixCached = resp.Usage != nil && resp.Usage.CacheReadTokens > 0
 		totalTokens := int64(0)
 		if resp.Usage != nil {
 			totalTokens = resp.Usage.TotalTokens
@@ -408,7 +414,7 @@ func (r *Runner) runMainTask(ctx context.Context, messages []llm.Message, taskKe
 		}
 
 		var results []ToolCallResult
-		taskCompleted := false
+		var batch toolBatch
 		hasValidResult := false
 
 		// Capture the model's native reasoning content for this turn. Models
@@ -417,17 +423,17 @@ func (r *Runner) runMainTask(ctx context.Context, messages []llm.Message, taskKe
 		thinking := resp.ReasoningContent()
 		for _, call := range calls {
 			cp := r.executeTool(ctx, request.Tools, taskKey, call, rec, thinking)
+			batch.observe(cp.Action)
 			if cp.Action == Fail {
 				return false, StopNone, fmt.Errorf("task failed: %s", cp.Content)
-			} else if cp.Action == Complete {
+			} else if cp.Action == Complete || cp.Action == CompleteReview {
 				results = append(results, ToolCallResult{
 					ToolCallID: call.ID,
 					Name:       call.Function.Name,
 					Result:     cp.Content,
 				})
-				taskCompleted = true
 			} else if cp.Content != "" {
-				results = append(results, ToolCallResult{
+				results = append(results, ToolCallResult{Receipt: cp.Receipt, ObservedRead: cp.ObservedRead,
 					ToolCallID: call.ID,
 					Name:       call.Function.Name,
 					Result:     cp.Content,
@@ -442,7 +448,7 @@ func (r *Runner) runMainTask(ctx context.Context, messages []llm.Message, taskKe
 			}
 		}
 
-		if taskCompleted {
+		if batch.complete() {
 			return true, StopNone, nil
 		}
 		if !hasValidResult {
@@ -494,7 +500,11 @@ func (r *Runner) runMainTask(ctx context.Context, messages []llm.Message, taskKe
 func (r *Runner) executeTool(ctx context.Context, definitions []llm.ToolDef, taskKey string, call llm.ToolCall, rec *session.TaskRecord, thinking string) ToolOutcome {
 	for _, definition := range definitions {
 		if definition.Type == "function" && definition.Function.Name == call.Function.Name {
-			return r.task.ExecuteTool(ctx, taskKey, call, rec, thinking)
+			provider, problem := providerCall(definition.Function, call)
+			if problem != "" {
+				return ToolOutcome{Content: problem}
+			}
+			return r.task.ExecuteTool(ctx, taskKey, provider, rec, thinking)
 		}
 	}
 	return ToolOutcome{Content: tool.NotAvailableMsg}
@@ -509,6 +519,9 @@ func (r *Runner) tokenBudgetExceeded() bool {
 
 func (r *Runner) runGraceRound(ctx context.Context, messages []llm.Message, taskKey string, sessionID string, started bool, stop MainLoopStop) (bool, MainLoopStop, error) {
 	graceDefs := r.task.Grace.Tools
+	if bind := r.task.BindTools; bind != nil {
+		graceDefs = bind(ctx, graceDefs)
+	}
 	if len(graceDefs) == 0 {
 		return false, stop, nil
 	}
@@ -575,17 +588,37 @@ func (r *Runner) runGraceRound(ctx context.Context, messages []llm.Message, task
 		return false, stop, nil
 	}
 
-	// Any explicit failure keeps the round incomplete, even if another tool
-	// in the same response reported completion.
-	completed := false
-	failed := false
+	var batch toolBatch
 	thinking := resp.ReasoningContent()
 	for _, call := range calls {
 		checkpoint := r.executeTool(ctx, request.Tools, taskKey, call, rec, thinking)
-		completed = completed || checkpoint.Action == Complete
-		failed = failed || checkpoint.Action == Fail
+		batch.observe(checkpoint.Action)
 	}
-	return completed && !failed, stop, nil
+	return batch.complete(), stop, nil
+}
+
+// A scoped review cannot rely on evidence returned in the very turn that
+// claims completion. Only accepted comments may accompany its single DONE.
+type toolBatch struct {
+	completions             int
+	scoped, pending, failed bool
+}
+
+func (b *toolBatch) observe(action ToolAction) {
+	switch action {
+	case Complete, CompleteReview:
+		b.completions++
+		b.scoped = b.scoped || action == CompleteReview
+	case Fail:
+		b.failed = true
+	case CommentAccepted:
+	default:
+		b.pending = true
+	}
+}
+
+func (b toolBatch) complete() bool {
+	return !b.failed && b.completions > 0 && (!b.scoped || (b.completions == 1 && !b.pending))
 }
 
 // addNextMessage extends the conversation with the assistant message and
@@ -600,17 +633,29 @@ func (r *Runner) addNextMessage(ctx context.Context, assistantContent string, to
 		next = append(next, llm.NewToolCallMessage(assistantContent, nil, native, reasoningContent))
 	}
 	for _, rs := range results {
-		next = append(next, llm.NewToolResultMessage(rs.ToolCallID, rs.Result))
+		message := llm.NewToolResultMessage(rs.ToolCallID, rs.Result)
+		message.ToolReceipt = rs.Receipt
+		next = append(next, message)
+	}
+	if slices.ContainsFunc(results, func(rs ToolCallResult) bool { return rs.ObservedRead }) {
+		if decision := reviewDecision(r.task); decision != "" {
+			next = append(next, llm.NewTextMessage("user", decision))
+		}
 	}
 	return r.appendMessages(ctx, next, messages, taskKey, st)
 }
 
 func (r *Runner) appendMessages(ctx context.Context, next []llm.Message, messages *[]llm.Message, taskKey string, st *compressionState) MainLoopStop {
 	maxAllowed := r.task.MaxContextTokens
-	softLimit := int(float64(maxAllowed) * tokenSoftThreshold)
+	softLimit := SoftTokenLimit(maxAllowed)
 	warnLimit := PromptTokenLimit(maxAllowed)
 
 	r.tryApplyPendingCompression(st, messages)
+	// Replacing past reads evicts the cached suffix. Keep a warm prefix until
+	// the incoming batch would put the conversation under context pressure.
+	if !st.prefixCached || CountMessagesTokens(*messages)+CountMessagesTokens(next) >= softLimit {
+		st.compactHistory(messages)
+	}
 	compress := func() error {
 		r.cancelPendingCompression(st)
 		var err error
@@ -647,4 +692,35 @@ func (r *Runner) appendMessages(ctx context.Context, next []llm.Message, message
 	}
 
 	return StopNone
+}
+
+func (st *compressionState) compactHistory(messages *[]llm.Message) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.pendingJob == nil {
+		*messages = compactHistory(*messages)
+	}
+}
+
+// Amortize prefix invalidation over a full replay page of replaceable bodies.
+// Copy before changing messages held by a previous request or trace.
+func compactHistory(messages []llm.Message) []llm.Message {
+	const pageBytes = 65536
+	size := 0
+	for _, m := range messages {
+		if m.Role == "tool" && m.ToolReceipt != "" {
+			size += len(m.ExtractText())
+		}
+	}
+	if size <= pageBytes {
+		return messages
+	}
+	out := slices.Clone(messages)
+	for i, m := range out {
+		if m.Role == "tool" && m.ToolReceipt != "" && len(m.ToolReceipt) < len(m.ExtractText()) {
+			out[i].Content = m.ToolReceipt
+			out[i].ToolReceipt = ""
+		}
+	}
+	return out
 }

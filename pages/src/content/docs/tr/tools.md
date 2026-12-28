@@ -310,7 +310,7 @@ Arama yapılıp eşleşme bulunamadığında `No matches found` satırından son
 ### Sınırlar {#limits-3}
 
 - Düz metin aramasında `search_text` tek satır olmalı ve **UTF-8 ile kodlandığında 256 baytı** geçmemelidir. Sorgu satır sonu (CRLF içindeki LF dahil) içeriyorsa veya sınırı aşıyorsa Git çalıştırılmadan hata döndürülür. Birden çok satırı aramak için her birini ayrı ayrı arayın. Bu 256 baytlık sınır PCRE desenleri için geçerli değildir.
-- Her iki arama türünde de **512 bayt veya daha kısa** eşleşen satırlar olduğu gibi döndürülür. Daha uzun satırlarda `line|` öneki sınıra dahil değildir. Geçerli UTF-8 karakterleri bölünmez ve bir tarafta kullanılmayan pay diğerine aktarılmaz.
+- Eşleşen her satır için **en fazla 512 bayt** gösterilir. Geniş aramalarda daha kısa satırlar da kısaltılabilir. Tam bağlam için aramayı daraltın veya `file_read` kullanın. `line|` öneki sınıra dahil değildir. Geçerli UTF-8 karakterleri bölünmez ve bir tarafta kullanılmayan pay diğerine aktarılmaz.
   - Düz metin: İlk eşleşmeye öncelik verilir. Kalan baytlar eşleşmenin öncesi ve sonrası arasında eşit bölünür; sayı tekse sonraki bölüme bir bayt fazla ayrılır. Büyük/küçük harfe duyarsız aramada eşleşmenin kendisi 512 baytı aşarsa yalnızca başlangıcı gösterilir.
   - Düzenli ifade: İlk eşleşmenin başlangıcından önce en fazla 256 bayt ve bu noktadan itibaren en fazla 256 bayt gösterilir. Uzun bir eşleşmenin sonu gösterilen bölümün dışında kalabilir.
 - Bir arama **tüm dosyalarda toplam en fazla 100 eşleşen satır** döndürür. Daha fazla satır eşleşirse çıktının başında bir uyarı yer alır. Diğer sonuçları görmek için `file_patterns` ile kapsamı daraltın.

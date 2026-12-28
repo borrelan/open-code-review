@@ -215,7 +215,7 @@ func TestDelegatePreviewGitignoreAccounting(t *testing.T) {
 		reviewable, excluded []delegatePreviewFileJSON
 	}{
 		{"ignored", "/*/\n", nil, []delegatePreviewFileJSON{excluded(source, "gitignore"), excluded(testFile, "gitignore")}},
-		{"reincluded", "/*/\n!/src/\n", []delegatePreviewFileJSON{source}, []delegatePreviewFileJSON{excluded(testFile, "default_path")}},
+		{"reincluded", "/*/\n!/src/\n", []delegatePreviewFileJSON{source, testFile}, nil},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			repo := initTestGitRepo(t)

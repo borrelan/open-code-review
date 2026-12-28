@@ -16,7 +16,7 @@ import (
 
 func PrepareInput(ctx context.Context, input Input) (Input, error) {
 	input.Diffs = nil
-	code, err := prepareCodeTools(ctx, input)
+	code, err := prepareCodeTools(ctx, input, nil)
 	if err != nil {
 		return input, err
 	}

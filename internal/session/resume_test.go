@@ -290,6 +290,7 @@ func TestApplyResumeLine_ReviewItemDone(t *testing.T) {
 		NewPath:     "handler.go",
 		Fingerprint: "fp-handler",
 		Comments:    []model.LlmComment{{Content: "potential nil deref"}},
+		Questions:   []string{"Which caller supplies nil?"},
 	})
 	s.applyResumeLine(line)
 	if s.CompletedCount() != 1 {
@@ -298,6 +299,13 @@ func TestApplyResumeLine_ReviewItemDone(t *testing.T) {
 	item, ok := s.Item("fp-handler")
 	if !ok {
 		t.Fatal("missing fp-handler")
+	}
+	if len(item.Questions) != 1 || item.Questions[0] != "Which caller supplies nil?" {
+		t.Fatalf("lost questions: %+v", item)
+	}
+	item.Questions[0] = "mutated"
+	if s.Items["fp-handler"].Questions[0] == "mutated" {
+		t.Fatal("mutated cache")
 	}
 	if item.FilePath != "handler.go" {
 		t.Errorf("FilePath = %q", item.FilePath)
@@ -926,5 +934,124 @@ func TestValidateScanOptions_RejectsWholeRepoScopeMismatch(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "<whole repo>") {
 		t.Fatalf("error = %q, want whole-repo scope in message", err.Error())
+	}
+}
+
+func TestRetryRangesAcrossManifestCycles(t *testing.T) {
+	for _, tc := range []struct {
+		name, fingerprint string
+		restart, fresh    bool
+		old, current      int
+	}{
+		{"same manifest", "first", false, false, 4, 8},
+		{"changed manifest", "second", false, false, 0, 0},
+		{"restart without reads", "second", true, false, 0, 0},
+		{"restart with fresh current only", "second", true, true, 0, 12},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &ResumeState{SessionID: "parent"}
+			apply := func(record any) {
+				t.Helper()
+				if err := s.applyResumeLine(mustJSON(t, record)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			end := func(fp string) {
+				m := &RunManifest{SchemaVersion: ManifestSchemaVersion, Operation: OperationReview, Input: ManifestInput{Mode: InputModeRange, ResolvedHead: "head"}}
+				m.Coverage.Failed = []CoverageItem{{Path: "a.go", Fingerprint: fp}}
+				apply(resumeRecord{Type: "session_end", SessionID: "parent", RunManifest: m})
+			}
+			read := func(args string) {
+				apply(map[string]any{"type": "tool_call", "sessionId": "parent", "taskType": MainTask, "tool_name": "file_read", "arguments": args, "ok": true})
+			}
+			read(`{"file_path":"a.go","side":"old","end_line":4}`)
+			read(`{"file_path":"a.go","end_line":8}`)
+			end("first")
+			if tc.restart {
+				apply(resumeRecord{Type: "session_start", SessionID: "parent"})
+				if s.Closed || s.Manifest != nil {
+					t.Fatal("new cycle inherited a completed manifest before session_end")
+				}
+			}
+			if tc.fresh {
+				read(`{"file_path":"a.go","end_line":12}`)
+			}
+			end(tc.fingerprint)
+			old, current := s.RetryRanges("a.go", tc.fingerprint)
+			if old.End != tc.old || current.End != tc.current {
+				t.Fatalf("got ranges %v %v, want ends %d %d", old, current, tc.old, tc.current)
+			}
+		})
+	}
+}
+
+func TestRetryRangesOnlyForFailedPinnedItems(t *testing.T) {
+	const path = "a,b.go"
+	for _, tc := range []string{"range", "commit", "workspace", "unclosed", "wrong-session", "completed", "stale", "wrong-path", "empty-head", "missing-manifest", "bad-schema"} {
+		t.Run(tc, func(t *testing.T) {
+			s := &ResumeState{SessionID: "parent"}
+			apply := func(record any) {
+				line, err := json.Marshal(record)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err = s.applyResumeLine(line); err != nil {
+					t.Fatal(err)
+				}
+			}
+			read := func(id, task, name, args string, ok bool) {
+				apply(map[string]any{"type": "tool_call", "sessionId": id, "taskType": task, "tool_name": name, "arguments": args, "ok": ok, "result": "FORGED"})
+			}
+			const last = `{"file_path":"a,b.go","start_line":3,"end_line":8}`
+			const ignored = `{"file_path":"a,b.go","end_line":999}`
+			read("parent", "main_task", "file_read", ignored, true)
+			read("parent", "main_task", "file_read", last, true)
+			read("parent", "main_task", "file_read", `{"file_path":"a,b.go","side":"old","end_line":4}`, true)
+			read("other", "main_task", "file_read", ignored, true)
+			read("parent", "main_task", "file_read", ignored, false)
+			read("parent", "plan_task", "file_read", ignored, true)
+			read("parent", "main_task", "code_search", ignored, true)
+			for _, bad := range []string{"{", `{"file_path":"a,b.go","end_line":0}`, `{"file_path":"a,b.go","start_line":6,"end_line":4}`, `{"file_path":"a,b.go","side":"bad","end_line":5}`} {
+				read("parent", "main_task", "file_read", bad, true)
+			}
+			m := &RunManifest{SchemaVersion: ManifestSchemaVersion, Operation: OperationReview, Input: ManifestInput{Mode: InputModeRange, ResolvedBase: "base", ResolvedHead: "head"}}
+			m.Coverage.Failed = []CoverageItem{{Path: path, Fingerprint: "fp"}}
+			id := "parent"
+			switch tc {
+			case "commit":
+				m.Input.Mode = InputModeCommit
+			case "workspace":
+				m.Input.Mode = InputModeWorkspace
+			case "empty-head":
+				m.Input.ResolvedHead = ""
+			case "completed":
+				m.Coverage.Completed = m.Coverage.Failed
+				m.Coverage.Failed = nil
+			case "stale":
+				m.Coverage.Failed[0].Fingerprint = "different"
+			case "wrong-path":
+				m.Coverage.Failed[0].Path = "b.go"
+			case "wrong-session":
+				id = "other"
+			case "missing-manifest":
+				m = nil
+			case "bad-schema":
+				m.SchemaVersion = "future"
+			}
+			if tc != "unclosed" {
+				apply(resumeRecord{Type: "session_end", SessionID: id, RunManifest: m})
+			}
+			old, current := s.RetryRanges(path, "fp")
+			if tc == "range" || tc == "commit" {
+				if old != (RetryRange{End: 4}) || current != (RetryRange{Start: 3, End: 8}) {
+					t.Fatalf("ranges %v %v", old, current)
+				}
+			} else if old.End != 0 || current.End != 0 {
+				t.Fatalf("unexpected ranges %v %v", old, current)
+			}
+			if s.CompletedCount() != 0 {
+				t.Fatal("reads granted coverage")
+			}
+		})
 	}
 }

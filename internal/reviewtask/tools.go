@@ -14,7 +14,10 @@ import (
 	"github.com/alibaba/open-code-review/internal/session"
 	"github.com/alibaba/open-code-review/internal/telemetry"
 	"github.com/alibaba/open-code-review/internal/tool"
+	"slices"
+	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // executeToolCall dispatches a single tool call from the LLM response and
@@ -35,6 +38,9 @@ func (r *Runner) executeToolCall(ctx context.Context, taskKey string, call llm.T
 		}
 		rawState, hasState := args["state"]
 		if !hasState {
+			if paths, _ := ctx.Value(assessmentPathsKey{}).([]string); len(paths) > 0 {
+				return tool.Of("Error: scoped task_done requires explicit state DONE or FAILED; DONE also requires assessments for each selected path.")
+			}
 			return tool.Complete()
 		}
 		state, ok := rawState.(string)
@@ -43,6 +49,13 @@ func (r *Runner) executeToolCall(ctx context.Context, taskKey string, call llm.T
 		}
 		switch state {
 		case "DONE":
+			if paths, _ := ctx.Value(assessmentPathsKey{}).([]string); len(paths) > 0 {
+				if err := validateAssessments(args["assessments"], paths, r.deps.Quick); err != nil {
+					return tool.Of("Error: " + err.Error())
+				}
+				reads, _ := ctx.Value(readSnapshotKey{}).(*ReadSnapshot)
+				reads.rememberAssessments(args["assessments"])
+			}
 			return tool.Complete()
 		case "FAILED":
 			return tool.Fail("task_done reported FAILED")
@@ -115,6 +128,16 @@ func (r *Runner) executeToolCall(ctx context.Context, taskKey string, call llm.T
 				if r.deps.DiffLookup != nil {
 					d = r.deps.DiffLookup(cm.Path)
 				}
+				// Quick review admits only excerpts grounded in this group's hunks.
+				if r.deps.Quick {
+					paths, _ := ctx.Value(assessmentPathsKey{}).([]string)
+					if d == nil || !slices.Contains(paths, cm.Path) || !diff.ResolveHunkComment(cm, d) {
+						r.RecordWarning("quick_anchor_unverified", taskKey, "A proposed finding could not be matched to this group's diff. It was withheld and retained in the session for deeper review.")
+						continue
+					}
+					r.deps.CommentCollector.Add(*cm)
+					continue
+				}
 				// Resolution order: the comment's own file, then a cross-file
 				// search, then the LLM. The cross-file search precedes the LLM
 				// because it needs the Agent's original ExistingCode, which the
@@ -184,7 +207,7 @@ func (r *Runner) executeToolCall(ctx context.Context, taskKey string, call llm.T
 			})
 			telemetry.RecordToolCall(asyncCtx, toolName, time.Since(startTime), true)
 			r.resetToolFailureStreak(taskKey, t.Name())
-			return tool.Of(tool.CommentSucceed)
+			return tool.TaskCheckpoint{CommentAccepted: true, Data: tool.CommentSucceed}
 		}
 
 		resolveAndCollect(ctx)
@@ -197,13 +220,13 @@ func (r *Runner) executeToolCall(ctx context.Context, taskKey string, call llm.T
 			rec.AddToolResult(t.Name(), call.Function.Arguments, tool.CommentSucceed)
 		}
 		r.resetToolFailureStreak(taskKey, t.Name())
-		return tool.Of(tool.CommentSucceed)
+		return tool.TaskCheckpoint{CommentAccepted: true, Data: tool.CommentSucceed}
 	}
 
 	// Synchronous path for all other tools
 	telemetry.PrintToolCallStarted(toolName, args)
 	_, toolSpan := telemetry.StartToolSpan(ctx, toolName)
-	result, err := p.Execute(ctx, args)
+	result, observed, err := tool.ExecuteObserved(ctx, p, args)
 	dur := time.Since(startTime)
 	ok := err == nil
 	telemetry.RecordToolResult(toolSpan, toolName, dur.Milliseconds(), err)
@@ -220,12 +243,77 @@ func (r *Runner) executeToolCall(ctx context.Context, taskKey string, call llm.T
 		}
 		return r.toolFailureResult(taskKey, toolName, fmt.Sprintf("Error executing tool %s: %v", toolName, err))
 	}
+	reads, _ := ctx.Value(readSnapshotKey{}).(*ReadSnapshot)
+	if observed {
+		reads.capture(ctx, toolName, args, result)
+	}
 	telemetry.PrintToolCallFinished(toolName, dur)
 	if rec != nil {
 		rec.AddToolResult(toolName, call.Function.Arguments, result)
 	}
 	r.resetToolFailureStreak(taskKey, toolName)
-	return tool.Of(result)
+	checkpoint := tool.Of(result)
+	checkpoint.ObservedRead = observed && ctx.Err() == nil
+	if reads != nil && checkpoint.ObservedRead && len(result) > 2048 {
+		checkpoint.Receipt = readReceipt(result)
+	}
+	return checkpoint
+}
+
+func validateAssessments(raw any, paths []string, quick bool) error {
+	items, ok := raw.([]any)
+	if !ok {
+		return fmt.Errorf("task_done requires assessments for the selected paths %q", paths)
+	}
+	// A question can accompany its disposition or be sent separately. Track
+	// each independently so a question can never substitute for coverage.
+	type state struct{ assessed, asked bool }
+	selected := make(map[string]state, len(paths))
+	for _, path := range paths {
+		selected[path] = state{}
+	}
+	for _, item := range items {
+		entry, _ := item.(map[string]any)
+		path, _ := entry["path"].(string)
+		seen, known := selected[path]
+		if !known {
+			return fmt.Errorf("unselected assessment path; use the selected paths %q", paths)
+		}
+		count := 1
+		if v, exists := entry["assessment"]; exists {
+			text, ok := v.(string)
+			if !ok || strings.TrimSpace(text) == "" || !utf8.ValidString(text) || seen.assessed {
+				return fmt.Errorf("expected one nonempty assessment for %q", path)
+			}
+			seen.assessed = true
+			count++
+		}
+		if q, exists := entry["question"]; quick && exists {
+			text, ok := q.(string)
+			if seen.asked {
+				return fmt.Errorf("duplicate question for %q; combine into one question", path)
+			}
+			if !ok || strings.TrimSpace(text) == "" {
+				return fmt.Errorf("invalid question for %q; omit the field when settled", path)
+			}
+			if n := utf8.RuneCountInString(text); n > MaxQuestionChars {
+				return fmt.Errorf("question for %q has %d characters; shorten to at most %d and resubmit task_done with all assessments, without repeating comments", path, n, MaxQuestionChars)
+			}
+			seen.asked = true
+			count++
+		}
+		if count == 1 || len(entry) != count {
+			return fmt.Errorf("invalid assessment fields for %q", path)
+		}
+		selected[path] = seen
+	}
+	for _, path := range paths {
+		if !selected[path].assessed {
+			return fmt.Errorf("task_done DONE requires exactly one assessment per selected path %q; missing %q", paths, path)
+		}
+	}
+
+	return nil
 }
 
 // parseToolArgs returns a writable map even for JSON null, matching

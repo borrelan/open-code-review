@@ -113,11 +113,11 @@ func TestWhyExcluded_ExtensionFilter(t *testing.T) {
 			expected: ExcludeExtension,
 		},
 		{
-			name: "unsupported extension md",
+			name: "supported extension md",
 			diff: model.Diff{
 				NewPath: "docs/guide.md",
 			},
-			expected: ExcludeExtension,
+			expected: ExcludeNone,
 		},
 		{
 			name: "supported extension go",
@@ -168,18 +168,18 @@ func TestWhyExcluded_DefaultPathFilter(t *testing.T) {
 		expected ExcludeReason
 	}{
 		{
-			name: "test file excluded by default path",
+			name: "test file reviewed by default",
 			diff: model.Diff{
 				NewPath: "foo_test.go",
 			},
-			expected: ExcludeDefaultPath,
+			expected: ExcludeNone,
 		},
 		{
-			name: "java test file excluded",
+			name: "java test file reviewed",
 			diff: model.Diff{
 				NewPath: "src/test/java/com/example/FooTest.java",
 			},
-			expected: ExcludeDefaultPath,
+			expected: ExcludeNone,
 		},
 		{
 			name: "regular source file not excluded",
@@ -196,25 +196,25 @@ func TestWhyExcluded_DefaultPathFilter(t *testing.T) {
 			expected: ExcludeNone,
 		},
 		{
-			name: "rust integration test excluded by default path",
+			name: "rust integration test reviewed by default",
 			diff: model.Diff{
 				NewPath: "tests/integration.rs",
 			},
-			expected: ExcludeDefaultPath,
+			expected: ExcludeNone,
 		},
 		{
-			name: "rust tests.rs module excluded by default path",
+			name: "rust tests.rs module reviewed by default",
 			diff: model.Diff{
 				NewPath: "crates/core/src/tests.rs",
 			},
-			expected: ExcludeDefaultPath,
+			expected: ExcludeNone,
 		},
 		{
-			name: "rust _tests.rs file excluded by default path",
+			name: "rust _tests.rs file reviewed by default",
 			diff: model.Diff{
 				NewPath: "crates/core/src/parser_tests.rs",
 			},
-			expected: ExcludeDefaultPath,
+			expected: ExcludeNone,
 		},
 		{
 			name: "rust benchmark file excluded by default path",
@@ -224,18 +224,18 @@ func TestWhyExcluded_DefaultPathFilter(t *testing.T) {
 			expected: ExcludeDefaultPath,
 		},
 		{
-			name: "cpp gtest file excluded by default path",
+			name: "cpp gtest file reviewed by default",
 			diff: model.Diff{
 				NewPath: "absl/strings/str_cat_test.cc",
 			},
-			expected: ExcludeDefaultPath,
+			expected: ExcludeNone,
 		},
 		{
-			name: "c file in tests directory excluded by default path",
+			name: "c file in tests directory reviewed by default",
 			diff: model.Diff{
 				NewPath: "tests/unit/test_list.c",
 			},
-			expected: ExcludeDefaultPath,
+			expected: ExcludeNone,
 		},
 		{
 			name: "cpp contest source kept",
@@ -284,11 +284,11 @@ func TestWhyExcluded_UserIncludePattern(t *testing.T) {
 			expected: ExcludeNone,
 		},
 		{
-			name: "include pattern bypasses default-path exclusion for test files",
+			name: "include pattern bypasses default-path exclusion for generated files",
 			diff: model.Diff{
-				NewPath: "src/foo/bar_test.go",
+				NewPath: "src/foo/bar.gen.go",
 			},
-			// IMPORTANT: Even though *_test.go is excluded by IsExcludedPath,
+			// IMPORTANT: Even though *.gen.go is excluded by IsReviewExcludedPath,
 			// matching an include pattern returns ExcludeNone before that check.
 			expected: ExcludeNone,
 		},
@@ -303,7 +303,7 @@ func TestWhyExcluded_UserIncludePattern(t *testing.T) {
 				NewPath: "cmd/baz.go",
 			},
 			// .go is a supported extension and cmd/baz.go does not hit
-			// IsExcludedPath, so it falls through to ExcludeNone.
+			// IsReviewExcludedPath, so it falls through to ExcludeNone.
 			expected: ExcludeNone,
 		},
 		{
@@ -329,12 +329,12 @@ func TestWhyExcluded_UserIncludePattern(t *testing.T) {
 		},
 		// --- Default-path exclusion still applies to non-included files ---
 		{
-			name: "non-included test file excluded by default path",
+			name: "non-included generated file excluded by default path",
 			diff: model.Diff{
-				NewPath: "internal/handler_test.go",
+				NewPath: "internal/handler.gen.go",
 			},
 			// Does not match include patterns, falls through.
-			// IsExcludedPath matches *_test.go → ExcludeDefaultPath.
+			// IsReviewExcludedPath matches *.gen.go → ExcludeDefaultPath.
 			expected: ExcludeDefaultPath,
 		},
 	}
@@ -351,11 +351,11 @@ func TestWhyExcluded_UserIncludePattern(t *testing.T) {
 
 // TestWhyExcluded_IncludeBypassesDefaultPath verifies that a file matching
 // an include pattern is reviewed even when it would normally be excluded by
-// the default-path filter (e.g. test files, generated code patterns).
+// the default-path filter (e.g. generated code).
 func TestWhyExcluded_IncludeBypassesDefaultPath(t *testing.T) {
 	agent := New(Args{
 		FileFilter: &rules.FileFilter{
-			Include: []string{"**/*_test.go"},
+			Include: []string{"**/*.gen.go"},
 		},
 	})
 
@@ -365,14 +365,14 @@ func TestWhyExcluded_IncludeBypassesDefaultPath(t *testing.T) {
 		expected ExcludeReason
 	}{
 		{
-			name: "test file explicitly included overrides default-path exclusion",
+			name: "generated file explicitly included overrides default-path exclusion",
 			diff: model.Diff{
-				NewPath: "foo_test.go",
+				NewPath: "foo.gen.go",
 			},
 			expected: ExcludeNone,
 		},
 		{
-			name: "non-test file still reviewed via default checks",
+			name: "non-generated file still reviewed via default checks",
 			diff: model.Diff{
 				NewPath: "main.go",
 			},
@@ -697,5 +697,32 @@ func TestDiffStatus(t *testing.T) {
 				t.Errorf("diffStatus() = %v, want %v", got, tt.expected)
 			}
 		})
+	}
+}
+
+func TestReviewDocsAndTests(t *testing.T) {
+	a := New(Args{FileFilter: &rules.FileFilter{Exclude: []string{"private/**"}}})
+	for path, want := range map[string]ExcludeReason{
+		"docs/specs/PC-PILOT/pilot-p10-scenario-deck.md":     ExcludeNone,
+		"src/features/workspace/supportedReadRoutes.spec.ts": ExcludeNone,
+		"README.MARKDOWN":                 ExcludeNone,
+		"pkg/__tests__/index.ts":          ExcludeNone,
+		"vendor/example.spec.ts":          ExcludeDefaultPath,
+		"fixtures/readme.md":              ExcludeDefaultPath,
+		"src/generated.generated.spec.ts": ExcludeDefaultPath,
+		"private/notes.md":                ExcludeUserRule,
+		"private/main_test.go":            ExcludeUserRule,
+		"node_modules/pkg/README.md":      ExcludeDefaultPath,
+	} {
+		if got := a.whyExcluded(model.Diff{NewPath: path}); got != want {
+			t.Errorf("%s: got %q, want %q", path, got, want)
+		}
+	}
+	r, err := rules.LoadDefault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Resolve("docs/guide.md") == r.DefaultRule || r.Resolve("README.MARKDOWN") != r.Resolve("docs/guide.md") {
+		t.Fatal("Markdown should resolve to dedicated documentation guidance")
 	}
 }

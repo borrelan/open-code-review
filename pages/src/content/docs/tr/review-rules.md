@@ -40,7 +40,7 @@ Daha yüksek öncelikli katmanın dosyası yoksa hata verilmeden atlanır. `.ope
 
 Birbirinden bağımsız üç alan vardır:
 
-- `include` — İsteğe bağlıdır. Yerleşik varsayılan dışlama kalıplarını (aşağıdaki test dosyası dışlamaları gibi) **atlatan** glob kalıplarıdır. İzin verilen dosyaların tamamını belirleyen bir liste değildir: eşleşmeyen dosyalar da `unsupported_ext` ve `default_path` kontrollerinden geçerek incelemeye alınabilir.
+- `include` — İsteğe bağlıdır. Yerleşik varsayılan dışlama kalıplarını **atlatan** glob kalıplarıdır. İzin verilen dosyaların tamamını belirleyen bir liste değildir: eşleşmeyen dosyalar da `unsupported_ext` ve `default_path` kontrollerinden geçerek incelemeye alınabilir.
 - `exclude` — İsteğe bağlıdır. OCR'ın **incelememesi** gereken dosyaları belirler. Kullanıcının tanımladığı filtreler arasında en yüksek önceliğe sahiptir.
 - `rules` — **Tanımlandıkları sırayla** değerlendirilen `{path, rule}` girdileri dizisidir. Dosyayla ilk eşleşen `path` kalıbı, OCR'ın o dosya için modele göndereceği istemi belirler.
 
@@ -110,7 +110,7 @@ Filtre, [`internal/agent/selection.go`](https://github.com/alibaba/open-code-rev
 3. **`user_exclude`** — Yol, kullanıcının `exclude` kalıplarından biriyle eşleşiyorsa dışlanır.
 4. **`user_include`** — Yol, tanımlanmış bir `include` kalıbıyla eşleşiyorsa **hemen tutulur**; aşağıdaki `unsupported_ext` ve `default_path` aşamaları atlanır.
 5. **`unsupported_ext`** — Dosya uzantısı [izin listesinde](https://github.com/alibaba/open-code-review/blob/main/internal/config/allowlist/supported_file_types.json) yoksa dışlanır.
-6. **`default_path`** — Yol, yerleşik dışlama kalıbıyla eşleşiyorsa dışlanır. Bunlar test dosyalarını (`**/*_test.go`, `**/*.test.{js,jsx,ts,tsx,mts,cts}`, `**/*_spec.rb` vb.) ve bağımlılık/derleme çıktısı dizinlerini (`**/node_modules/**`, `**/vendor/**`, `**/target/**` vb.) kapsar.
+6. **`default_path`** — İnceleme, değişen testleri ve Markdown dosyalarını varsayılan olarak kapsar. Depo taraması bunları atlar. Üretilen dosyalar ve bağımlılıklar kapsam dışıdır.
 
 Altı aşamayı geçen dosyalar LLM'e gönderilir; ancak farkın kendisi `max_tokens` değerinin %80'ini aşıyorsa `selectFiles`, dosyayı `too_large` olarak dışlar. Yeni yolu `/dev/null` olan dosyalar da incelenecek yeni içerik olmadığından `deleted` olarak işaretlenir. Token harcamadan filtre sonucunu görmek için `ocr review --preview` kullanın.
 
@@ -133,47 +133,12 @@ Yerleşik gizli dosya yolları incelenmez ([`internal/config/allowlist/default_s
 
 ### Varsayılan yol dışlamaları {#default-path-exclusions}
 
-[Yerleşik dışlama listesi](https://github.com/alibaba/open-code-review/blob/main/internal/config/allowlist/default_exclude_patterns.json) test dosyalarını, test verilerini, anlık görüntüleri, üretilmiş kodu, bağımlılıkları, önbellekleri ve derleme çıktılarını kapsar:
+[Yerleşik dışlama listesi](https://github.com/alibaba/open-code-review/blob/main/internal/config/allowlist/default_exclude_patterns.json) test verilerini, anlık görüntüleri, üretilmiş kodu, bağımlılıkları, önbellekleri ve derleme çıktılarını kapsar:
 
-- `**/*_test.go`
-- `**/src/test/java/**/*.java`
-- `**/src/test/**/*.{kt,kts}`
-- `**/*Test.fs`
-- `**/*.test.{js,jsx,ts,tsx,mts,cts}`
-- `**/*.spec.{js,jsx,ts,tsx,mts,cts}`
-- `**/__tests__/**`
-- `**/test/**/*_test.py`
-- `**/tests/**/*_test.py`
-- `**/*_test.py`
-- `**/test_*.py`
-- `**/*_spec.rb`
-- `**/spec/**/*_spec.rb`
-- `**/*Test.java`
-- `**/*Tests.java`
-- `**/*_test.rs`
-- `**/*_tests.rs`
-- `**/tests.rs`
-- `**/tests/**/*.rs`
 - `**/benches/**/*.rs`
-- `**/*_{test,tests,unittest,benchmark}.{c,cc,cpp,cxx}`
-- `**/{test,tests,unittests}/**/*.{c,h,cc,cpp,cxx,hpp,hxx}`
+- `**/*_benchmark.{c,cc,cpp,cxx}`
 - `**/{bench,benchmarks}/**/*.{c,h,cc,cpp,cxx,hpp,hxx}`
 - `**/oh_modules/**`
-- `**/*.test.ets`
-- `**/test/**/*.jl`
-- `**/test/**/*.hs`
-- `**/*Spec.hs`
-- `**/test/**/*.lhs`
-- `**/*Spec.lhs`
-- `**/tests/**/*.nim`
-- `**/tests/**/*.nu`
-- `**/test/**/*.nu`
-- `**/*_test.nu`
-- `**/test_*.nu`
-- `**/test-*.nu`
-- `**/tests/**/*.R`
-- `**/test/**/*.{clj,cljs,cljc}`
-- `**/*_test.{clj,cljs,cljc}`
 - `**/resources/public/js/compiled/**/*.{js,cljs,cljc,edn}`
 - `**/.cpcache/**`
 - `**/.shadow-cljs/**`
@@ -187,12 +152,6 @@ Yerleşik gizli dosya yolları incelenmez ([`internal/config/allowlist/default_s
 - `**/*.pb.go`
 - `**/*.pb.cc`
 - `**/*.pb.h`
-- `**/*Test.swift`
-- `**/*Tests.swift`
-- `**/Tests/**/*.swift`
-- `**/tests/**/*.elm`
-- `**/test/**/*.zig`
-- `**/*_test.zig`
 - `**/kitex_gen/**/*.go`
 - `**/*.capnp.h`
 - `**/*.capnp.go`
@@ -200,18 +159,7 @@ Yerleşik gizli dosya yolları incelenmez ([`internal/config/allowlist/default_s
 - `**/*_capnp.rs`
 - `**/*_capnp.py`
 - `**/build/**/*.move`
-- `**/tests/**/*.move`
-- `**/*_test.move`
-- `**/*_tests.move`
-- `**/test/**/*.ml`
-- `**/tb_*.{v,sv,vhd,vhdl}`
-- `**/*_tb.{v,sv,vhd,vhdl}`
 - `lib/**/*.sol`
-- `**/*.t.sol`
-- `**/test/**/*.sol`
-- `**/tests/**/*.sol`
-- `**/test/**/*.vy`
-- `**/tests/**/*.vy`
 - `**/node_modules/**`
 - `**/bower_components/**`
 - `**/.pnpm-store/**`
@@ -273,6 +221,7 @@ Gömülü `system_rules.json` içindeki tüm kalıplar, eşleşme sıraları kor
 
 | Kalıp                                         | Kural belgesi                                                                                              |
 | ----------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| `**/*.{md,markdown}` | `markdown.md` |
 | `**/*.properties`                               | `properties.md` — i18n / yapılandırma dosyaları.                                                         |
 | `**/*{mapper,dao}*.xml`                         | `mapper_dao_xml.md` — MyBatis biçiminde eşleyici SQL.                                                       |
 | `**/pom.xml`                                    | `pom_xml.md` — Maven bağımlılıkları.                                                                    |
@@ -411,7 +360,7 @@ Bir kural beklediğiniz gibi çalışmıyorsa bu komutu kullanın. Seçilen **ka
 }
 ```
 
-`include` tanımlandığında `src/` içindeki dosyalar, yerleşik dışlama kalıbıyla (ör. test dosyası kalıbıyla) eşleşseler bile tutulur. `src/` dışındaki dosyalara normal uzantı ve varsayılan yol kontrolleri uygulanmaya devam eder. `include`, yalnızca bu dosyaların inceleneceğini belirten bir liste değil, filtreleri atlama yoludur.
+`include` tanımlandığında `src/` içindeki dosyalar, yerleşik dışlama kalıbıyla eşleşseler bile tutulur. `src/` dışındaki dosyalara normal uzantı ve varsayılan yol kontrolleri uygulanmaya devam eder. `include`, yalnızca bu dosyaların inceleneceğini belirten bir liste değil, filtreleri atlama yoludur.
 
 ### PR'a özel kural kullanma {#per-pr-override}
 

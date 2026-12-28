@@ -88,7 +88,7 @@ func TestLargeDeniedInventory(test *testing.T) {
 	if err != nil || len(prepared.Diffs) != 1 || !strings.Contains(prepared.Diffs[0].Diff, "+one source change") {
 		test.Fatalf("scoped preparation: %+v %v", prepared.Diffs, err)
 	}
-	code, err := prepareCodeTools(test.Context(), prepared)
+	code, err := prepareCodeTools(test.Context(), prepared, nil)
 	if err != nil {
 		test.Fatal(err)
 	}
@@ -144,7 +144,7 @@ func TestScopedSearchBatchesAndPatterns(test *testing.T) {
 	if err != nil || len(prepared.Diffs) != len(paths)+3 {
 		test.Fatalf("batched diff preparation: %d %v", len(prepared.Diffs), err)
 	}
-	code, err := prepareCodeTools(test.Context(), prepared)
+	code, err := prepareCodeTools(test.Context(), prepared, nil)
 	if err != nil {
 		test.Fatal(err)
 	}

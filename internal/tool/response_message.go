@@ -12,9 +12,12 @@ type ToolCallResult struct {
 
 // TaskCheckpoint signals terminal completion or failure, or carries data back to the LLM.
 type TaskCheckpoint struct {
-	Data      string
-	Completed bool
-	Failed    bool
+	ObservedRead    bool
+	CommentAccepted bool
+	Receipt         string
+	Data            string
+	Completed       bool
+	Failed          bool
 }
 
 // Complete returns a checkpoint signaling task completion.

@@ -200,9 +200,17 @@ func (f *fakeLLM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Main-task rounds carry tool definitions; the plan phase does not.
 	if hasTools {
+		input := map[string]any{"state": "DONE"}
+		if bytes.Contains(raw, []byte(`"assessments"`)) {
+			input["assessments"] = []map[string]string{{"path": file, "assessment": "Inspected the marked change against the supplied fixture."}}
+		}
+		data, err := json.Marshal(input)
+		if err != nil {
+			panic(err)
+		}
 		_, _ = fmt.Fprintf(w, `{"id":"msg_1","type":"message","role":"assistant","model":"claude-test",
-			"content":[{"type":"tool_use","id":"tu_1","name":"task_done","input":{"state":"DONE"}}],
-			"stop_reason":"tool_use","usage":{"input_tokens":%d,"output_tokens":5}}`, f.mainInputTokens)
+			"content":[{"type":"tool_use","id":"tu_1","name":"task_done","input":%s}],
+			"stop_reason":"tool_use","usage":{"input_tokens":%d,"output_tokens":5}}`, data, f.mainInputTokens)
 		return
 	}
 	_, _ = w.Write([]byte(`{"id":"msg_1","type":"message","role":"assistant","model":"claude-test",

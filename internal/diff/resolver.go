@@ -55,6 +55,13 @@ func ResolveLineNumbers(comments []model.LlmComment, diffs []model.Diff) []model
 	return result
 }
 
+// ResolveHunkComment requires the quoted source to match a supplied hunk.
+// Caller-provided line numbers do not prove that an excerpt exists.
+func ResolveHunkComment(cm *model.LlmComment, d *model.Diff) bool {
+	cm.StartLine, cm.EndLine = 0, 0
+	return cm.ExistingCode != "" && resolveFromHunk(d, cm)
+}
+
 // ResolveComment attempts to resolve StartLine/EndLine for a single comment
 // by matching ExistingCode against the diff. Returns true on success.
 func ResolveComment(cm *model.LlmComment, d *model.Diff) bool {

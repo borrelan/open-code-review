@@ -12,6 +12,7 @@ import (
 	"github.com/alibaba/open-code-review/internal/llm"
 	"github.com/alibaba/open-code-review/internal/model"
 	"github.com/alibaba/open-code-review/internal/session"
+	"github.com/alibaba/open-code-review/internal/session/sessiontest"
 	"github.com/alibaba/open-code-review/internal/tool"
 )
 
@@ -252,7 +253,7 @@ func TestExecuteToolCall_CodeCommentAsyncPool(t *testing.T) {
 		CommentWorkerPool: pool,
 	})
 
-	rec := &session.TaskRecord{}
+	history, rec := sessiontest.NewRecord(t, "fixture.go")
 	cp := r.executeToolCall(context.Background(), "async.go", llm.ToolCall{
 		Function: llm.FunctionCall{
 			Name:      tool.CodeComment.Name(),
@@ -263,8 +264,9 @@ func TestExecuteToolCall_CodeCommentAsyncPool(t *testing.T) {
 	if cp.Data != tool.CommentSucceed {
 		t.Fatalf("cp.Data = %q, want CommentSucceed", cp.Data)
 	}
-	if len(rec.ToolResults) != 1 || rec.ToolResults[0].Result != "(async)" {
-		t.Errorf("recorded results = %+v, want one (async) entry", rec.ToolResults)
+	toolResults := sessiontest.Records(t, history, "fixture.go")[session.MainTask][0].ToolResults
+	if len(toolResults) != 1 || toolResults[0].Result != "(async)" {
+		t.Errorf("recorded results = %+v, want one (async) entry", toolResults)
 	}
 
 	// Drain the pool and confirm the comment was collected with the injected path.
@@ -300,7 +302,7 @@ func TestExecuteToolCall_CodeCommentDiffResolved(t *testing.T) {
 		DiffLookup:       diffLookup,
 	})
 
-	rec := &session.TaskRecord{}
+	history, rec := sessiontest.NewRecord(t, "fixture.go")
 	cp := r.executeToolCall(context.Background(), "resolved.go", llm.ToolCall{
 		Function: llm.FunctionCall{
 			Name:      tool.CodeComment.Name(),
@@ -311,8 +313,9 @@ func TestExecuteToolCall_CodeCommentDiffResolved(t *testing.T) {
 	if cp.Data != tool.CommentSucceed {
 		t.Fatalf("cp.Data = %q, want CommentSucceed", cp.Data)
 	}
-	if len(rec.ToolResults) != 1 || rec.ToolResults[0].Result != tool.CommentSucceed {
-		t.Errorf("recorded results = %+v, want one success entry", rec.ToolResults)
+	toolResults := sessiontest.Records(t, history, "fixture.go")[session.MainTask][0].ToolResults
+	if len(toolResults) != 1 || toolResults[0].Result != tool.CommentSucceed {
+		t.Errorf("recorded results = %+v, want one success entry", toolResults)
 	}
 
 	comments := collector.Comments()

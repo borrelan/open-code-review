@@ -45,19 +45,18 @@ OCR 用一条**四层优先级链**解析规则。对每个文件路径，按序
 
 三个独立字段：
 
-- `include`——可选。glob 模式，用于*绕过*内置的默认排除模式（测试文件排除——见
-  下文）**以及扩展名允许列表**。它不是白名单：不匹配任何 `include` 模式的
+- `include`——可选。glob 模式，用于*绕过*内置的默认排除模式**以及扩展名允许列表**。它不是白名单：不匹配任何 `include` 模式的
   文件仍会经过 `unsupported_ext` 和 `default_path` 检查，可能仍被评审。
 - `exclude`——可选。OCR 不予评审的文件 glob 模式。在用户配置的过滤规则中优先级最高。
 - `rules`——`{path, rule}` 条目数组，按**声明顺序**求值。第一个 `path` glob
   匹配该文件的条目，决定 OCR 发给模型的 prompt。
 
 `include` 也是评审内置允许列表之外的扩展名的方式——例如与代码一起变更的
-Markdown 契约文档：
+AsciiDoc 契约文档：
 
 ```json
 {
-  "include": ["**/*.md"]
+  "include": ["**/*.adoc"]
 }
 ```
 
@@ -148,8 +147,7 @@ OCR 用 [`bmatcuk/doublestar/v4`](https://pkg.go.dev/github.com/bmatcuk/doublest
 5. **`unsupported_ext`**——文件扩展名在
    [白名单](https://github.com/alibaba/open-code-review/blob/main/internal/config/allowlist/supported_file_types.json)
    里吗？不在则排除。
-6. **`default_path`**——路径匹配某个内置测试文件排除模式
-   （`**/*_test.go`、`**/*.test.{js,jsx,ts,tsx,mts,cts}`、`**/*_spec.rb`……）吗？排除。
+6. **`default_path`** — 默认评审变更的测试和 Markdown 文件。仓库扫描仍跳过这些文件。生成文件和依赖项默认排除。
 
 通过全部六重门的文件才发给 LLM，除非仅 diff 本身就超过 `max_tokens` 的 80%：
 `selectFiles` 在各门之后施加该上限，并把文件排除为 `too_large`。它同样把新路径
@@ -178,47 +176,12 @@ OCR 用 [`bmatcuk/doublestar/v4`](https://pkg.go.dev/github.com/bmatcuk/doublest
 
 内置排除列表（见
 [`internal/config/allowlist/default_exclude_patterns.json`](https://github.com/alibaba/open-code-review/blob/main/internal/config/allowlist/default_exclude_patterns.json)）
-涵盖测试文件、测试夹具、快照、生成代码、依赖项、缓存和构建产物：
+涵盖测试夹具、快照、生成代码、依赖项、缓存和构建产物：
 
-- `**/*_test.go`
-- `**/src/test/java/**/*.java`
-- `**/src/test/**/*.{kt,kts}`
-- `**/*Test.fs`
-- `**/*.test.{js,jsx,ts,tsx,mts,cts}`
-- `**/*.spec.{js,jsx,ts,tsx,mts,cts}`
-- `**/__tests__/**`
-- `**/test/**/*_test.py`
-- `**/tests/**/*_test.py`
-- `**/*_test.py`
-- `**/test_*.py`
-- `**/*_spec.rb`
-- `**/spec/**/*_spec.rb`
-- `**/*Test.java`
-- `**/*Tests.java`
-- `**/*_test.rs`
-- `**/*_tests.rs`
-- `**/tests.rs`
-- `**/tests/**/*.rs`
 - `**/benches/**/*.rs`
-- `**/*_{test,tests,unittest,benchmark}.{c,cc,cpp,cxx}`
-- `**/{test,tests,unittests}/**/*.{c,h,cc,cpp,cxx,hpp,hxx}`
+- `**/*_benchmark.{c,cc,cpp,cxx}`
 - `**/{bench,benchmarks}/**/*.{c,h,cc,cpp,cxx,hpp,hxx}`
 - `**/oh_modules/**`
-- `**/*.test.ets`
-- `**/test/**/*.jl`
-- `**/test/**/*.hs`
-- `**/*Spec.hs`
-- `**/test/**/*.lhs`
-- `**/*Spec.lhs`
-- `**/tests/**/*.nim`
-- `**/tests/**/*.nu`
-- `**/test/**/*.nu`
-- `**/*_test.nu`
-- `**/test_*.nu`
-- `**/test-*.nu`
-- `**/tests/**/*.R`
-- `**/test/**/*.{clj,cljs,cljc}`
-- `**/*_test.{clj,cljs,cljc}`
 - `**/resources/public/js/compiled/**/*.{js,cljs,cljc,edn}`
 - `**/.cpcache/**`
 - `**/.shadow-cljs/**`
@@ -232,12 +195,6 @@ OCR 用 [`bmatcuk/doublestar/v4`](https://pkg.go.dev/github.com/bmatcuk/doublest
 - `**/*.pb.go`
 - `**/*.pb.cc`
 - `**/*.pb.h`
-- `**/*Test.swift`
-- `**/*Tests.swift`
-- `**/Tests/**/*.swift`
-- `**/tests/**/*.elm`
-- `**/test/**/*.zig`
-- `**/*_test.zig`
 - `**/kitex_gen/**/*.go`
 - `**/*.capnp.h`
 - `**/*.capnp.go`
@@ -245,18 +202,7 @@ OCR 用 [`bmatcuk/doublestar/v4`](https://pkg.go.dev/github.com/bmatcuk/doublest
 - `**/*_capnp.rs`
 - `**/*_capnp.py`
 - `**/build/**/*.move`
-- `**/tests/**/*.move`
-- `**/*_test.move`
-- `**/*_tests.move`
-- `**/test/**/*.ml`
-- `**/tb_*.{v,sv,vhd,vhdl}`
-- `**/*_tb.{v,sv,vhd,vhdl}`
 - `lib/**/*.sol`
-- `**/*.t.sol`
-- `**/test/**/*.sol`
-- `**/tests/**/*.sol`
-- `**/test/**/*.vy`
-- `**/tests/**/*.vy`
 - `**/node_modules/**`
 - `**/bower_components/**`
 - `**/.pnpm-store/**`
@@ -324,6 +270,7 @@ OCR 用 [`bmatcuk/doublestar/v4`](https://pkg.go.dev/github.com/bmatcuk/doublest
 
 | 模式                                            | 规则文档                                                              |
 | ----------------------------------------------- | --------------------------------------------------------------------- |
+| `**/*.{md,markdown}` | `markdown.md` |
 | `**/*.properties`                               | `properties.md`——i18n / 配置文件。                                    |
 | `**/*{mapper,dao}*.xml`                         | `mapper_dao_xml.md`——MyBatis 风格 mapper SQL。                        |
 | `**/pom.xml`                                    | `pom_xml.md`——Maven 依赖。                                            |
@@ -465,7 +412,7 @@ Rule:
 }
 ```
 
-设置 `include` 后，`src/` 内的文件即使本会被内置默认排除模式（如测试文件）剔除
+设置 `include` 后，`src/` 内的文件即使本会被内置默认排除模式剔除
 也会被保留。`src/` 之外的文件仍走正常的 ext / default 检查——`include` 是绕过机制，
 不是白名单。
 

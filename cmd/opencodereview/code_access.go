@@ -7,12 +7,34 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/alibaba/open-code-review/internal/agent"
 	"github.com/alibaba/open-code-review/internal/diff"
+	"github.com/alibaba/open-code-review/internal/evidence"
+	"github.com/alibaba/open-code-review/internal/llm"
 	"github.com/alibaba/open-code-review/internal/tool"
 )
+
+func availableCodeToolDefs(definitions []llm.ToolDef, repoDir string) []llm.ToolDef {
+	if tool.ASTSearchAvailable(repoDir) {
+		return definitions
+	}
+	return slices.DeleteFunc(slices.Clone(definitions), func(definition llm.ToolDef) bool {
+		return definition.Function.Name == "ast_search"
+	})
+}
+
+func availableReviewToolDefs(definitions []llm.ToolDef, repoDir string, bundle *evidence.Bundle) []llm.ToolDef {
+	definitions = availableCodeToolDefs(definitions, repoDir)
+	if bundle == nil {
+		definitions = slices.DeleteFunc(slices.Clone(definitions), func(definition llm.ToolDef) bool {
+			return definition.Function.Name == "evidence_read"
+		})
+	}
+	return definitions
+}
 
 type reviewCodeTools struct {
 	reader     *tool.FileReader

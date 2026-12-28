@@ -445,7 +445,7 @@ por regex. Se nenhuma busca rodou (por exemplo, em uma árvore vazia), nenhum mo
 - Na busca literal, `search_text` deve ter uma única linha de **até 256 bytes em UTF-8**.
   Se houver uma quebra de linha (inclusive o LF de um CRLF) ou o limite for excedido, a busca é
   rejeitada antes de executar o Git. Para buscar várias linhas, faça uma busca para cada uma. O limite de 256 bytes não se aplica ao padrão PCRE.
-- Nos dois modos, linhas de **até 512 bytes** são exibidas por inteiro. Nos trechos de linhas mais longas, o prefixo `line|` não conta para o limite.
+- Cada linha encontrada mostra **até 512 bytes**. Em buscas amplas, mesmo linhas menores podem aparecer abreviadas. Restrinja a busca ou use `file_read` para ver o contexto completo. O prefixo `line|` fica fora do limite.
   Nenhum caractere UTF-8 válido é cortado ao meio, e a cota não usada de um lado não passa para o outro.
   - Busca literal: a primeira correspondência tem prioridade. Os bytes restantes são divididos igualmente antes e depois dela; se sobrar um byte, ele fica com o trecho posterior. Se a própria correspondência ultrapassar 512 bytes numa busca que ignora maiúsculas e minúsculas, só seu início é exibido.
   - Expressão regular: são exibidos até 256 bytes antes do início da primeira correspondência e até 256 bytes a partir desse ponto. O fim de uma correspondência longa pode ficar fora do trecho.

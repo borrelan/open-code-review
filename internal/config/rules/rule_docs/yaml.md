@@ -1,1 +1,1 @@
-Check for spelling errors in yaml-keys within YAML files; ignore the content of yaml-values.
+Check for spelling errors in yaml-keys within YAML files. Review behavior-changing values against their schema and consumers, including types, duplicate keys and incorrect mappings. Assess repeated entries together. Avoid spelling nits in arbitrary data.

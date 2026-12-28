@@ -13,6 +13,7 @@ import (
 	"github.com/alibaba/open-code-review/internal/llm"
 	"github.com/alibaba/open-code-review/internal/model"
 	"github.com/alibaba/open-code-review/internal/session"
+	"github.com/alibaba/open-code-review/internal/session/sessiontest"
 	"github.com/alibaba/open-code-review/internal/tool"
 )
 
@@ -21,7 +22,8 @@ func TestFileReadPathErrorsRemainVisibleWithoutChangingStreak(t *testing.T) {
 	registry.Register(tool.NewFileRead(&tool.FileReader{RepoDir: t.TempDir(), Omitted: model.SnapshotOmissions{"oversize.go": true}}))
 	registry.Freeze()
 	runner := NewRunner(Deps{Tools: registry})
-	record := &session.TaskRecord{}
+	history, record := sessiontest.NewRecord(t, "task")
+	expectedResults := []string{}
 	call := func(arguments string) tool.TaskCheckpoint {
 		return runner.executeToolCall(t.Context(), "task", llm.ToolCall{
 			Function: llm.FunctionCall{Name: "file_read", Arguments: arguments},
@@ -39,14 +41,21 @@ func TestFileReadPathErrorsRemainVisibleWithoutChangingStreak(t *testing.T) {
 			if result.Data != want || result.Failed || result.Completed {
 				t.Fatalf("%s: unexpected checkpoint: %+v", path, result)
 			}
-			entry := record.ToolResults[len(record.ToolResults)-1]
-			if entry.OK || entry.Result != want {
-				t.Fatalf("unexpected session result: %+v", entry)
-			}
+			expectedResults = append(expectedResults, want)
 		}
 	}
 	if result := call(invalid); !strings.Contains(result.Data, "second consecutive failure") {
 		t.Errorf("path errors changed the retry allowance: %s", result.Data)
+	}
+	records := sessiontest.Records(t, history, "task")[session.MainTask]
+	if len(records) != 1 || len(records[0].ToolResults) != 11 {
+		t.Fatalf("tool journal=%+v", records)
+	}
+	for index, want := range expectedResults {
+		entry := records[0].ToolResults[index+1]
+		if entry.OK || entry.Result != want {
+			t.Fatalf("unexpected session result: %+v", entry)
+		}
 	}
 	if got := len(runner.ToolFailures()); got != 11 {
 		t.Errorf("recorded %d failures, want 11", got)

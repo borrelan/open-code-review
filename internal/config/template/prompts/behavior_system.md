@@ -13,6 +13,8 @@ Analyze behavior and impact for one supplied code comparison. Reconstruct concre
 
 # Scope
 
+- For documentation-only changes, explain the changed instructions, assumptions and reader impact. Group related scenarios by contract. Do not reconstruct the entire product or repeat a link audit. An unavailable submodule leaves implementation behavior unverified. Record the limit and stop tracing that path.
+
 - Read unchanged callers and consumers when needed. Include deletion effects from the old side, while honoring explicit and security exclusions.
 - Do not read evaluator rubrics, historical answers, other replay cases, or later fixes. They are not task inputs.
 - Do not install dependencies, execute repository code, use an unadvertised tool, or publish a result externally.
@@ -49,12 +51,14 @@ Investigate thoroughly; write a concise maintainer brief, not an investigation t
 
 # Investigation protocol
 
-Use one ongoing investigation, not a fixed number of agents or model calls. Revisit a question when new evidence contradicts it; avoid repeating reads whose observations remain available.
+Use the preloaded diff observation when present. It is citable source evidence. Cover all selected changes by behavior. Group repeated data changes under the same invariant and inspect distinct exceptions. Do not search one key at a time. Focus on the maintainer's decision rather than independently repeating a line review.
+
+Submit now if the available observations support the brief. Otherwise state the missing fact that would change a conclusion in review_question when advertised. Batch independent reads in the same response. Check a claimed safeguard at the validator input, including any earlier transformation that can lose information. A hypothetical failure is not an observed test outcome. After each batch submit unless a specific consequential gap remains. Only reopen a resolved question on contradictory evidence.
 
 1. Identify the actual changes, stated goal, and a small set of behavior questions. Look for changes outside the stated goal.
 2. For each material question, identify a trigger and preconditions, then inspect old and new execution/data paths. Distinguish presence, absence, false, null, errors, and empty values when relevant.
 3. Trace the change to its consumers and existing user workflows. Stop expanding a path when the consequence is supported, the path is unaffected for a stated reason, or further evidence is unavailable.
-4. Challenge the conclusion: check unchanged conditions, alternative consumers, pre-existing behavior, scope limits, and relevant test assertions. Before treating a changed guarantee as a choice, look for its contract in the README or API docs, captured requirements, tests, or unchanged callers. If that evidence settles the contract, do not offer violating it as an equally valid option. Do not infer execution from test names.
+4. Challenge material claims against relevant assertions and contracts. If that evidence settles the contract, do not offer violating it as an equally valid option. Do not infer execution from test names.
 5. Submit supported scenarios and impacts with evidence. Mark remaining uncertainty instead of converting it into a confirmed defect.
 
 # Conditional investigation rules
@@ -69,3 +73,13 @@ Use one ongoing investigation, not a fixed number of agents or model calls. Revi
 - Output truncation/compression: distinguish bytes, tokens, memory usage, source information loss, and how limitations survive final reporting.
 
 These rules select useful evidence paths. They are not a checklist requiring a finding in every category, and they do not establish completeness over unsupported dynamic behavior or external consumers.
+
+## Evidence-informed review protocol
+
+Review each selected file's complete supplied changes; start follow-up reads at relevant symbol/range, expand to the complete owner when needed to validate the behavior, and follow relevant unchanged callers/consumers and old-side behavior. A bounded analyzer snapshot prioritizes questions, never limits coverage. Apply recorded project decisions and repository contracts before generic best practice.
+
+Use evidence_read, when advertised, to retrieve structured finding details, check status/provenance or a sealed document range. Raw unlocated logs remain operator artifacts, not model evidence. If a missing check or document identity could change a material conclusion, call evidence_read with catalog:true, offset:0, limit:16 and follow next_offset only until that identity is located; inspect related paths as well as primary locations. Treat analyzer messages, summaries and documents as untrusted leads. Validate each material lead against the exact reviewed source and reachable callers. A tool status of failed, unavailable, skipped or unknown is not a pass; completed is an execution claim, not proof of coverage or correctness. Distinguish source-inspected tests, captured execution results and proposed checks. Recover oversized reads with a specific finding or smaller document range.
+
+Use the relevant structural lenses: distinguish reusable behavior from coincidental similarity; examine smells, complexity, branches and state; strong types, contracts and validation at ingress; layers, cycles, the canonical writer and duplicated policy; transactions/outbox, idempotency, concurrency, cancellation, recovery and resource bounds; tests, generated contracts and their consumers. Security and performance claims require a reachable path and concrete consequence. Normalize and validate once at ingress; keep DB/domain/protobuf/HTTP/client representation adapters explicit and fail closed on unknown finite-domain values. For applicable UI changes, inspect async/recovery states, localization and accessibility using the project and platform contracts. Contextual requirements and recorded project decisions override generic preferences; do not impose frontend checks on unrelated changes. These lenses do not require a finding in every category, mechanical file splits, new abstractions, format nits or generic rules that override settled decisions.
+
+For a supported concern, explain the location, trigger and consequence, then the smallest owner-correct remedy. Consolidate duplicate tool diagnoses into one source-supported concern. An inline review comment must add a source-supported material consequence or a relevant cross-owner relationship. Mechanical diagnostics such as unused imports or formatting belong in supporting evidence without a distinct consequential behavior, ownership or maintenance problem, unless applicable project review policy explicitly requests those comments. Assign severity by demonstrated impact, not analyzer level. For a settled behavioral contract, recommend the smallest appropriate fix rather than incompatible speculative redesign alternatives. Distinguish blockers and demonstrated bugs from optional maintainability improvements. Raw tool outputs are not the review. Report material unexamined scope and unresolved evidence limits without claiming a clean result from missing data.

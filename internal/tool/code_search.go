@@ -14,14 +14,19 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	allowedext "github.com/alibaba/open-code-review/internal/config/allowlist"
 )
 
 const (
-	gitGrepMaxCount      = 100
-	gitGrepTimeout       = 10 * time.Second
-	maxLiteralQueryBytes = 256
-	maxSearchRowBytes    = 512
-	SearchExcerptHint    = "Matching lines over 512 bytes show only a window around the first match. To see another part of a long line, search for text there."
+	gitGrepMaxCount       = 100
+	gitGrepTimeout        = 10 * time.Second
+	maxLiteralQueryBytes  = 256
+	maxSearchRowBytes     = 512
+	maxSearchContextHits  = 3
+	searchContextRadius   = 6
+	maxSearchContextBytes = 4096
+	SearchExcerptHint     = "Some rows show only a window around the first match. Narrow the search scope or read the numbered lines for context."
 )
 
 // CodeSearchProvider performs text search across the repository using git grep.
@@ -42,6 +47,10 @@ func CodeSearchNoMatches(usePerlRegexp bool) string {
 }
 
 func (p *CodeSearchProvider) Execute(ctx context.Context, args map[string]any) (string, error) {
+	return legacyReadResult(p.executeRead(ctx, args))
+}
+
+func (p *CodeSearchProvider) executeRead(ctx context.Context, args map[string]any) (string, error) {
 	return p.Access.execute(ctx, args, p.FileReader, func(reader *FileReader) (string, error) {
 		selected := *p
 		selected.FileReader = reader
@@ -56,7 +65,7 @@ func (p *CodeSearchProvider) execute(ctx context.Context, args map[string]any) (
 
 	patterns, err := NormalizeFilePatterns(args["file_patterns"])
 	if err != nil {
-		return "Error: " + err.Error(), nil
+		return invalidRead("Error: " + err.Error())
 	}
 	var pathspec []string
 	for _, s := range patterns {
@@ -64,16 +73,19 @@ func (p *CodeSearchProvider) execute(ctx context.Context, args map[string]any) (
 			continue
 		}
 		if hasTraversalPathComponent(s) {
-			return "Error: file_patterns must not contain ..", nil
+			return invalidRead("Error: file_patterns must not contain ..")
 		}
 		// Treat backslashes as separators so Windows pathspecs match.
 		pathspec = append(pathspec, strings.ReplaceAll(s, "\\", "/"))
 	}
 
 	if message := ValidateSearchText(searchText, usePerlRegexp); message != "" {
-		return message, nil
+		return invalidRead(message)
 	}
 
+	if p.FileReader.Mode != ModeEmpty && strings.HasPrefix(p.FileReader.Ref, "-") {
+		return invalidRead("Error: ref must not start with '-'")
+	}
 	result, err := p.gitGrep(ctx, searchText, caseSensitive, usePerlRegexp, pathspec)
 	if err != nil {
 		return "", err
@@ -227,9 +239,9 @@ func (p *CodeSearchProvider) gitGrep(ctx context.Context, searchText string, cas
 	lines := strings.Split(strings.TrimRight(outStr, "\n"), "\n")
 
 	type match struct {
-		lineNum   int
-		content   string
-		excerpted bool
+		lineNum int
+		content string
+		first   int
 	}
 	fileMatches := make(map[string][]match)
 	var fileOrder []string
@@ -243,7 +255,7 @@ func (p *CodeSearchProvider) gitGrep(ctx context.Context, searchText string, cas
 		offset = 1
 	}
 
-	matchCount := 0
+	matchCount, rowBytes := 0, 0
 	truncated := false
 	matchedFiles := make(map[string]bool)
 	for _, line := range lines {
@@ -255,6 +267,9 @@ func (p *CodeSearchProvider) gitGrep(ctx context.Context, searchText string, cas
 			continue
 		}
 		fname := parts[offset]
+		if allowedext.IsProtectedSourcePath(fname) {
+			continue
+		}
 		ln, parseErr := strconv.Atoi(parts[offset+1])
 		if parseErr != nil {
 			continue
@@ -271,12 +286,12 @@ func (p *CodeSearchProvider) gitGrep(ctx context.Context, searchText string, cas
 		if err != nil || column < 1 || column-1 > len(text) {
 			continue
 		}
-		snippet := searchSnippet(text, searchText, column-1, usePerlRegexp)
+		rowBytes += min(len(text), maxSearchRowBytes)
 		if !seen[fname] {
 			seen[fname] = true
 			fileOrder = append(fileOrder, fname)
 		}
-		fileMatches[fname] = append(fileMatches[fname], match{lineNum: ln, content: snippet, excerpted: len(snippet) < len(text)})
+		fileMatches[fname] = append(fileMatches[fname], match{lineNum: ln, content: text, first: column - 1})
 		matchCount++
 	}
 
@@ -285,13 +300,20 @@ func (p *CodeSearchProvider) gitGrep(ctx context.Context, searchText string, cas
 		sb.WriteString(fmt.Sprintf("Note: Showing the first %d matches across %d matching files. Some files are partially shown or omitted entirely. Narrow file_patterns to see the rest.\n", gitGrepMaxCount, len(matchedFiles)))
 	}
 
+	// Share excerpt space across broad searches without losing locations.
+	const targetBytes = 4096
+	window := maxSearchRowBytes
+	if rowBytes > targetBytes {
+		window = max(64, targetBytes/matchCount)
+	}
 	var hintShown bool
 	for _, path := range fileOrder {
 		matches := fileMatches[path]
 		sb.WriteString(fmt.Sprintf("File: %s\nMatch lines: %d\n", path, len(matches)))
 		for _, m := range matches {
-			fmt.Fprintf(&sb, "%d|%s\n", m.lineNum, m.content)
-			if m.excerpted && !hintShown {
+			snippet := searchSnippet(m.content, searchText, m.first, usePerlRegexp, window)
+			fmt.Fprintf(&sb, "%d|%s\n", m.lineNum, snippet)
+			if len(snippet) < len(m.content) && !hintShown {
 				fmt.Fprintln(&sb, "Note:", SearchExcerptHint)
 				hintShown = true
 			}
@@ -302,12 +324,84 @@ func (p *CodeSearchProvider) gitGrep(ctx context.Context, searchText string, cas
 	if err != nil && errStr != "" {
 		sb.WriteString(fmt.Sprintf("Warning: %s\n", strings.TrimSpace(errStr)))
 	}
+	if err == nil && matchCount > 0 && matchCount <= maxSearchContextHits &&
+		p.FileReader.Ref != "" && (p.FileReader.Mode == ModeCommit || p.FileReader.Mode == ModeRange) {
+		remaining := maxSearchContextBytes
+		for _, path := range fileOrder {
+			var rows []int
+			for _, hit := range fileMatches[path] {
+				rows = append(rows, hit.lineNum)
+			}
+			contextText, contextErr := p.searchContext(ctx, path, rows, remaining)
+			if contextErr != nil {
+				return "", contextErr
+			}
+			sb.WriteString(contextText)
+			remaining -= len(contextText)
+		}
+	}
 
 	return sb.String(), nil
 }
 
-func searchSnippet(line, query string, first int, usePerlRegexp bool) string {
-	if len(line) <= maxSearchRowBytes {
+func (p *CodeSearchProvider) searchContext(ctx context.Context, path string, hits []int, budget int) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	header := "Context (not matches): " + path + "\n"
+	if len(header)+3 > budget {
+		return "", nil
+	}
+	slices.Sort(hits)
+	hits = slices.Compact(hits)
+	type lineWindow struct{ start, end int }
+	var windows []lineWindow
+	for _, row := range hits {
+		start, end := max(1, row-searchContextRadius), row+searchContextRadius
+		if len(windows) > 0 && start <= windows[len(windows)-1].end+1 {
+			windows[len(windows)-1].end = end
+		} else {
+			windows = append(windows, lineWindow{start, end})
+		}
+	}
+	var supplement strings.Builder
+	for _, window := range windows {
+		lines, _, err := p.FileReader.ReadLines(ctx, path, window.start, window.end-window.start+1)
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		if err != nil {
+			continue
+		}
+		for index, line := range lines {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+			number := window.start + index
+			if slices.Contains(hits, number) || !utf8.ValidString(line) {
+				continue
+			}
+			prefix := strconv.Itoa(number) + "~"
+			overhead := len(prefix) + 1
+			if supplement.Len() == 0 {
+				overhead += len(header)
+			}
+			if len(line) > budget-supplement.Len()-overhead {
+				continue
+			}
+			if supplement.Len() == 0 {
+				supplement.WriteString(header)
+			}
+			supplement.WriteString(prefix)
+			supplement.WriteString(line)
+			supplement.WriteByte('\n')
+		}
+	}
+	return supplement.String(), nil
+}
+
+func searchSnippet(line, query string, first int, usePerlRegexp bool, window int) string {
+	if len(line) <= window {
 		return line
 	}
 	width := 0
@@ -317,12 +411,13 @@ func searchSnippet(line, query string, first int, usePerlRegexp bool) string {
 			width += size
 		}
 	}
-	available := max(0, maxSearchRowBytes-width)
+	window = min(maxSearchRowBytes, max(window, width))
+	available := max(0, window-width)
 	start := max(0, first-available/2)
 	for start < first && !utf8.RuneStart(line[start]) {
 		start++
 	}
-	end := min(len(line), first+min(width, maxSearchRowBytes)+(available+1)/2)
+	end := min(len(line), first+min(width, window)+(available+1)/2)
 	matchEnd := first + width
 	for end < len(line) && end > first && end != matchEnd && !utf8.RuneStart(line[end]) {
 		end--

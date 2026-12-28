@@ -254,16 +254,17 @@ func hasSuspectTruncation(entries []any) bool {
 	return false
 }
 
-// CommentRepair records that the deterministic repair ran on a serialized
-// `comments` argument; nil means it did not. Callers report it so a schema
-// violation the framework papers over still leaves a trace. A count is all it
-// needs, because an accepted repair is an intact one — see hasSuspectTruncation.
+// CommentRepair records an unambiguous schema repair for the review journal.
 type CommentRepair struct {
 	EscapedChars int
+	single       bool
 }
 
 // Message renders the repair as a single warning line.
 func (r *CommentRepair) Message() string {
+	if r.single {
+		return "wrapped a single anchored comment in the required comments array"
+	}
 	return fmt.Sprintf("comments arrived as a serialized string instead of an array; "+
 		"repaired %d unescaped character(s)", r.EscapedChars)
 }

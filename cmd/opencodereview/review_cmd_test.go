@@ -41,6 +41,7 @@ func TestReviewPlanningOptIn(test *testing.T) {
 			retryTestGit(test, repo, "commit", "-qm", "change")
 
 			server := newFakeLLM()
+			server.markers = map[string]string{"var _ = 1": "example.go"}
 			var planCalls, mainCalls atomic.Int32
 			startFakeLLM(test, http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 				body, err := io.ReadAll(request.Body)

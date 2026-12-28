@@ -638,6 +638,35 @@ func TestManifestFlowGroupBudgetStopIsPartialWhenSomeFilesHaveComments(t *testin
 	}
 }
 
+func TestManifestScopedCommentsCannotSubstituteForAssessments(t *testing.T) {
+	diffs := []model.Diff{{OldPath: "a.go", NewPath: "a.go", Diff: "+a", Insertions: 1}}
+	base := newManifestFlowAgent(t, diffs, nil)
+	args := base.args
+	args.ScopedGroups = true
+	args.CommentCollector.Add(model.LlmComment{Path: "a.go", Content: "provisional finding"})
+	a := New(args)
+	a.diffs = diffs
+	comments, err := a.dispatchSubtasks(t.Context())
+	if err != nil || len(comments) != 1 {
+		t.Fatalf("provisional comment missing: %v %v", comments, err)
+	}
+	manifest := finishManifestFlow(t, a)
+	if manifest.TerminalState != session.StateFailed || len(manifest.Coverage.Completed) != 0 || len(manifest.Coverage.Failed) != 1 {
+		t.Fatalf("unattested path received coverage: %+v", manifest.Coverage)
+	}
+}
+
+func TestQuickResumeRefusesLostCheckpoints(t *testing.T) {
+	d := model.Diff{OldPath: "cached.go", NewPath: "cached.go", Diff: "+cached", Insertions: 1}
+	fp := reviewItemFingerprint(session.ReviewModeRange, d)
+	a := newManifestFlowAgent(t, []model.Diff{d}, &session.ResumeState{SessionID: "parent-run", ReviewMode: session.ReviewModeRange, DiffFrom: "main", DiffTo: "feature"})
+	a.args.Quick = true
+	seedParentManifest(t, a, fp)
+	if _, err := a.dispatchSubtasks(context.Background()); err == nil || !strings.Contains(err.Error(), "missing reusable checkpoints") {
+		t.Fatalf("expected refusal, got %v", err)
+	}
+}
+
 func TestManifestFlowResumeRecordsParentAndReusedItem(t *testing.T) {
 	diffs := []model.Diff{
 		{OldPath: "cached.go", NewPath: "cached.go", Diff: "+cached", Insertions: 1},

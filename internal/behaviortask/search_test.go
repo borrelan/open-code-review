@@ -32,7 +32,7 @@ func TestSearchProviderBoundaryFiltering(test *testing.T) {
 			test.Run(mode+"/"+side, func(test *testing.T) {
 				current := input
 				current.Mode = mode
-				code, err := prepareCodeTools(test.Context(), current)
+				code, err := prepareCodeTools(test.Context(), current, nil)
 				if err != nil {
 					test.Fatal(err)
 				}
@@ -95,7 +95,7 @@ func TestSearchProviderBoundaryFiltering(test *testing.T) {
 }
 
 func TestScopedSearchExcerptWithWarning(test *testing.T) {
-	code, err := prepareCodeTools(test.Context(), fixture(test))
+	code, err := prepareCodeTools(test.Context(), fixture(test), nil)
 	if err != nil {
 		test.Fatal(err)
 	}
@@ -143,7 +143,7 @@ func TestScopedLiteralValidationBeforeGit(t *testing.T) {
 
 func TestSearchProviderBoundaryOutcomes(test *testing.T) {
 	input := fixture(test)
-	code, err := prepareCodeTools(test.Context(), input)
+	code, err := prepareCodeTools(test.Context(), input, nil)
 	if err != nil {
 		test.Fatal(err)
 	}
@@ -265,7 +265,7 @@ func TestSearchPathsBoundaryIndexConflicts(test *testing.T) {
 			test.Run(mode+"/"+side, func(test *testing.T) {
 				current := input
 				current.Mode = mode
-				code, err := prepareCodeTools(test.Context(), current)
+				code, err := prepareCodeTools(test.Context(), current, nil)
 				if err != nil {
 					test.Fatal(err)
 				}
@@ -302,7 +302,7 @@ func TestSearchPathsBoundaryWindowsAndLiteralPatterns(test *testing.T) {
 			test.Run(mode+"/"+side, func(test *testing.T) {
 				current := input
 				current.Mode = mode
-				code, err := prepareCodeTools(test.Context(), current)
+				code, err := prepareCodeTools(test.Context(), current, nil)
 				if err != nil {
 					test.Fatal(err)
 				}
@@ -322,7 +322,7 @@ func TestSearchPathsBoundaryWindowsAndLiteralPatterns(test *testing.T) {
 
 func TestSearchPathsRejectsIllegalFilePatterns(test *testing.T) {
 	input := fixture(test)
-	code, err := prepareCodeTools(test.Context(), input)
+	code, err := prepareCodeTools(test.Context(), input, nil)
 	if err != nil {
 		test.Fatal(err)
 	}

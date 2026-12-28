@@ -52,7 +52,7 @@ func (tpl *BehaviorTemplate) Validate() error {
 	if tpl.MaxTokens <= 0 || tpl.MaxCompletionTokens <= 0 || tpl.MaxToolRequestTimes <= 0 {
 		return fmt.Errorf("behavior template requires positive budgets")
 	}
-	expected := []string{"code_search", "context_read", "file_find", "file_read", "file_read_diff", "submit_analysis"}
+	expected := []string{"ast_search", "code_search", "context_read", "evidence_read", "file_find", "file_read", "file_read_diff", "submit_analysis"}
 	actual := slices.Clone(tpl.MainTask.Tools)
 	slices.Sort(actual)
 	if !slices.Equal(actual, expected) || !slices.Equal(tpl.FinalRound.Tools, []string{"submit_analysis"}) || len(tpl.MemoryCompressionTask.Tools) != 0 {

@@ -119,9 +119,8 @@ func (a *Agent) preview(ctx context.Context) (*DiffPreview, error) {
 	return result, nil
 }
 
-// loadPreviewDiffs loads the normal review input plus provider-level directory
-// exclusions. Only Preview needs the excluded payload, so normal review runs do
-// not retain potentially large unified diffs or file contents for them.
+// Preview needs the full exclusions for line counts. Review keeps only
+// path identities and reasons in the coverage manifest.
 func (a *Agent) loadPreviewDiffs(ctx context.Context) (diff.DiffSet, error) {
 	var set diff.DiffSet
 	var err error

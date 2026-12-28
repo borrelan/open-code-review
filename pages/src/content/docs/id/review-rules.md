@@ -42,15 +42,15 @@ Lapisan sistem **selalu** tersedia karena tertanam dalam binari, sehingga OCR se
 
 Ada tiga bidang yang berdiri sendiri:
 
-- `include` — opsional. Pola glob yang _melewati_ pola pengecualian bawaan (misalnya pengecualian berkas pengujian, lihat di bawah) **serta daftar izin ekstensi**. Berkas yang tidak cocok dengan pola `include` tetap diperiksa oleh `unsupported_ext` dan `default_path`, sehingga berkas itu bisa saja ikut ditinjau.
+- `include` — opsional. Pola glob yang _melewati_ pola pengecualian bawaan **serta daftar izin ekstensi**. Berkas yang tidak cocok dengan pola `include` tetap diperiksa oleh `unsupported_ext` dan `default_path`, sehingga berkas itu bisa saja ikut ditinjau.
 - `exclude` — opsional. Pola glob untuk berkas yang _tidak boleh_ ditinjau OCR. Ini filter dengan prioritas tertinggi di antara filter yang dikonfigurasi pengguna.
 - `rules` — array entri `{path, rule}` yang diperiksa **sesuai urutan deklarasi**. Entri pertama dengan glob `path` yang cocok menentukan prompt yang dikirim OCR ke model untuk berkas itu.
 
-Anda juga dapat menggunakan `include` untuk meninjau berkas dengan ekstensi di luar daftar izin bawaan, misalnya kontrak dalam Markdown yang berubah bersama kodenya:
+Anda juga dapat menggunakan `include` untuk meninjau berkas dengan ekstensi di luar daftar izin bawaan, misalnya kontrak dalam AsciiDoc yang berubah bersama kodenya:
 
 ```json
 {
-  "include": ["**/*.md"]
+  "include": ["**/*.adoc"]
 }
 ```
 
@@ -123,7 +123,7 @@ Algoritme penyaringan di [`internal/agent/selection.go`](https://github.com/alib
 3. **`user_exclude`** — Jika path cocok dengan salah satu pola `exclude` pengguna, berkas dikecualikan.
 4. **`user_include`** — Jika pengguna menetapkan `include` dan path cocok, berkas **langsung disertakan**. Pemeriksaan `unsupported_ext` dan `default_path` di bawah ini dilewati.
 5. **`unsupported_ext`** — Jika ekstensi tidak ada di [daftar izin](https://github.com/alibaba/open-code-review/blob/main/internal/config/allowlist/supported_file_types.json), berkas dikecualikan.
-6. **`default_path`** — Jika path cocok dengan pola pengecualian bawaan, berkas dikecualikan. Pengecualian ini mencakup berkas pengujian (`**/*_test.go`, `**/*.test.{js,jsx,ts,tsx,mts,cts}`, `**/*_spec.rb`, dan sebagainya) serta direktori dependensi atau keluaran build (`**/node_modules/**`, `**/vendor/**`, `**/target/**`, dan sebagainya).
+6. **`default_path`** — Tinjauan menyertakan perubahan pada pengujian dan Markdown secara bawaan. Pemindaian repositori tetap melewatinya. Berkas hasil generasi dan dependensi dikecualikan.
 
 OCR mengirim berkas yang lolos keenam pemeriksaan ke LLM, kecuali jika diff berkas saja sudah melebihi 80% dari `max_tokens`. `selectFiles` menerapkan batas ini setelah semua pemeriksaan tadi dan mengecualikan berkas dengan alasan `too_large`. Berkas dengan path baru `/dev/null` ditandai `deleted` karena tidak ada konten baru untuk ditinjau. Jalankan `ocr review --preview` untuk melihat hasil penyaringan ini tanpa menggunakan token.
 
@@ -146,47 +146,12 @@ OCR tidak meninjau path rahasia bawaan berikut (lihat [`internal/config/allowlis
 
 ### Pengecualian path default {#default-path-exclusions}
 
-Daftar pengecualian bawaan (lihat [`internal/config/allowlist/default_exclude_patterns.json`](https://github.com/alibaba/open-code-review/blob/main/internal/config/allowlist/default_exclude_patterns.json)) mencakup berkas pengujian, data uji, snapshot, kode hasil generasi, dependensi, cache, dan keluaran build:
+Daftar pengecualian bawaan (lihat [`internal/config/allowlist/default_exclude_patterns.json`](https://github.com/alibaba/open-code-review/blob/main/internal/config/allowlist/default_exclude_patterns.json)) mencakup data uji, snapshot, kode hasil generasi, dependensi, cache, dan keluaran build:
 
-- `**/*_test.go`
-- `**/src/test/java/**/*.java`
-- `**/src/test/**/*.{kt,kts}`
-- `**/*Test.fs`
-- `**/*.test.{js,jsx,ts,tsx,mts,cts}`
-- `**/*.spec.{js,jsx,ts,tsx,mts,cts}`
-- `**/__tests__/**`
-- `**/test/**/*_test.py`
-- `**/tests/**/*_test.py`
-- `**/*_test.py`
-- `**/test_*.py`
-- `**/*_spec.rb`
-- `**/spec/**/*_spec.rb`
-- `**/*Test.java`
-- `**/*Tests.java`
-- `**/*_test.rs`
-- `**/*_tests.rs`
-- `**/tests.rs`
-- `**/tests/**/*.rs`
 - `**/benches/**/*.rs`
-- `**/*_{test,tests,unittest,benchmark}.{c,cc,cpp,cxx}`
-- `**/{test,tests,unittests}/**/*.{c,h,cc,cpp,cxx,hpp,hxx}`
+- `**/*_benchmark.{c,cc,cpp,cxx}`
 - `**/{bench,benchmarks}/**/*.{c,h,cc,cpp,cxx,hpp,hxx}`
 - `**/oh_modules/**`
-- `**/*.test.ets`
-- `**/test/**/*.jl`
-- `**/test/**/*.hs`
-- `**/*Spec.hs`
-- `**/test/**/*.lhs`
-- `**/*Spec.lhs`
-- `**/tests/**/*.nim`
-- `**/tests/**/*.nu`
-- `**/test/**/*.nu`
-- `**/*_test.nu`
-- `**/test_*.nu`
-- `**/test-*.nu`
-- `**/tests/**/*.R`
-- `**/test/**/*.{clj,cljs,cljc}`
-- `**/*_test.{clj,cljs,cljc}`
 - `**/resources/public/js/compiled/**/*.{js,cljs,cljc,edn}`
 - `**/.cpcache/**`
 - `**/.shadow-cljs/**`
@@ -200,12 +165,6 @@ Daftar pengecualian bawaan (lihat [`internal/config/allowlist/default_exclude_pa
 - `**/*.pb.go`
 - `**/*.pb.cc`
 - `**/*.pb.h`
-- `**/*Test.swift`
-- `**/*Tests.swift`
-- `**/Tests/**/*.swift`
-- `**/tests/**/*.elm`
-- `**/test/**/*.zig`
-- `**/*_test.zig`
 - `**/kitex_gen/**/*.go`
 - `**/*.capnp.h`
 - `**/*.capnp.go`
@@ -213,18 +172,7 @@ Daftar pengecualian bawaan (lihat [`internal/config/allowlist/default_exclude_pa
 - `**/*_capnp.rs`
 - `**/*_capnp.py`
 - `**/build/**/*.move`
-- `**/tests/**/*.move`
-- `**/*_test.move`
-- `**/*_tests.move`
-- `**/test/**/*.ml`
-- `**/tb_*.{v,sv,vhd,vhdl}`
-- `**/*_tb.{v,sv,vhd,vhdl}`
 - `lib/**/*.sol`
-- `**/*.t.sol`
-- `**/test/**/*.sol`
-- `**/tests/**/*.sol`
-- `**/test/**/*.vy`
-- `**/tests/**/*.vy`
 - `**/node_modules/**`
 - `**/bower_components/**`
 - `**/.pnpm-store/**`
@@ -286,6 +234,7 @@ Semua pola dalam `system_rules.json` yang tertanam tercantum di bawah ini sesuai
 
 | Pola | Dokumen aturan |
 | --- | --- |
+| `**/*.{md,markdown}` | `markdown.md` |
 | `**/*.properties` | `properties.md` — berkas i18n atau konfigurasi. |
 | `**/*{mapper,dao}*.xml` | `mapper_dao_xml.md` — SQL mapper bergaya MyBatis. |
 | `**/pom.xml` | `pom_xml.md` — dependensi Maven. |
@@ -424,7 +373,7 @@ Simpan sebagai `<repo>/.opencodereview/rule.json` dan sertakan dalam commit:
 }
 ```
 
-Dengan `include`, berkas dalam `src/` disertakan meskipun biasanya dikecualikan oleh pola bawaan, misalnya berkas pengujian. Berkas di luar `src/` tetap menjalani pemeriksaan ekstensi dan path default. `include` hanya memungkinkan berkas yang cocok melewati pemeriksaan tersebut.
+Dengan `include`, berkas dalam `src/` disertakan meskipun biasanya dikecualikan oleh pola bawaan. Berkas di luar `src/` tetap menjalani pemeriksaan ekstensi dan path default. `include` hanya memungkinkan berkas yang cocok melewati pemeriksaan tersebut.
 
 ### Mengganti aturan untuk satu pull request {#per-pr-override}
 

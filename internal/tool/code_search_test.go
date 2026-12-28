@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/alibaba/open-code-review/internal/gitcmd"
+	"github.com/alibaba/open-code-review/internal/model"
 )
 
 const wantLiteralSearchMiss = "No matches found\nSearch mode: literal. If you intended a regex search, set use_perl_regexp: true."
@@ -1100,24 +1101,24 @@ func TestLiteralRuneBoundaries(t *testing.T) {
 		{"\u754c", "\u754c"},
 	} {
 		line := pad + "x" + tc.hit + "y" + pad
-		got := searchSnippet(line, tc.query, len(pad)+1, false)
+		got := searchSnippet(line, tc.query, len(pad)+1, false, maxSearchRowBytes)
 		if len(got) > 512 || len(got) < 508 || !utf8.ValidString(got) || !strings.Contains(got, tc.hit) || !strings.Contains(line, got) {
 			t.Errorf("invalid window for %q: %q", tc.query, got)
 		}
 	}
 	wideHit := strings.Repeat("\u212a", 256)
-	got := searchSnippet(pad+wideHit+pad, strings.Repeat("k", 256), len(pad), false)
+	got := searchSnippet(pad+wideHit+pad, strings.Repeat("k", 256), len(pad), false, maxSearchRowBytes)
 	if got != wideHit[:510] {
 		t.Fatalf("a folded match larger than 512 bytes must stop at a rune boundary: %q", got)
 	}
-	if got := searchSnippet("hit"+strings.Repeat("\x80", 600), "hit", 0, false); got != "hit" {
+	if got := searchSnippet("hit"+strings.Repeat("\x80", 600), "hit", 0, false, maxSearchRowBytes); got != "hit" {
 		t.Fatalf("invalid trailing bytes removed part of the match: %q", got)
 	}
 	query := strings.Repeat("k", 100)
 	hit := strings.Repeat("\u212a", 100)
 	context := strings.Repeat("x", 128)
 	for _, line := range []string{hit + context, context + hit} {
-		if got := searchSnippet(line, query, strings.Index(line, hit), false); got != line {
+		if got := searchSnippet(line, query, strings.Index(line, hit), false, maxSearchRowBytes); got != line {
 			t.Errorf("unnecessarily shortened edge match to %d of %d bytes", len(got), len(line))
 		}
 	}
@@ -1163,5 +1164,168 @@ func TestCodeSearchExcerptsWithCRLFAndGitColumns(t *testing.T) {
 		if err != nil || !strings.Contains(result, tc.want) {
 			t.Fatalf("search for %q: got %q, %v, want row %q", tc.query, result, err, tc.want)
 		}
+	}
+}
+
+func TestBroadSearchRetainsLocationsAndFocusedDetail(t *testing.T) {
+	dir := setupTestRepo(t)
+	pad := strings.Repeat("\u754c", 60)
+	line := pad + "needle" + pad + "\n"
+	for i := range 10 {
+		writeTestFile(t, dir, fmt.Sprintf("part%d.txt", i), strings.Repeat(line, 10))
+	}
+	p := NewCodeSearch(&FileReader{RepoDir: dir, Mode: ModeWorkspace})
+	for _, regex := range []bool{false, true} {
+		args := map[string]any{"search_text": "needle", "use_perl_regexp": regex}
+		got, err := p.Execute(t.Context(), args)
+		if err != nil || len(got) > 9000 || !utf8.ValidString(got) || strings.Count(got, "needle") != 100 || strings.Count(got, SearchExcerptHint) != 1 {
+			t.Fatalf("broad search bytes=%d hits=%d err=%v", len(got), strings.Count(got, "needle"), err)
+		}
+		for i := range 10 {
+			if !strings.Contains(got, fmt.Sprintf("File: part%d.txt\nMatch lines: 10\n", i)) || strings.Count(got, fmt.Sprintf("\n%d|", i+1)) != 10 {
+				t.Fatal("lost search location")
+			}
+		}
+		args["file_patterns"] = []any{"part0.txt"}
+		got, err = p.Execute(t.Context(), args)
+		if err != nil || strings.Count(got, line) != 10 || strings.Contains(got, SearchExcerptHint) {
+			t.Fatalf("focused result unavailable: %v", err)
+		}
+	}
+}
+
+func TestCodeSearchPinnedContextSidesAndOverlap(t *testing.T) {
+	repo := setupTestRepo(t)
+	rows := make([]string, 25)
+	for i := range rows {
+		rows[i] = fmt.Sprintf("old-context-%02d", i+1)
+	}
+	rows[9], rows[12] = "needle first", "needle second"
+	writeTestFile(t, repo, "context.txt", strings.Join(rows, "\n"))
+	writeTestFile(t, repo, ".env", "PROTECTED-CONTEXT\n")
+	comparisonGit(t, repo, "add", ".")
+	comparisonGit(t, repo, "commit", "-m", "old context")
+	old := FileReader{RepoDir: repo, Mode: ModeCommit, Ref: getHeadCommit(t, repo), Runner: gitcmd.New(1)}
+	writeTestFile(t, repo, "context.txt", strings.ReplaceAll(strings.Join(rows, "\n"), "old-context", "new-context"))
+	comparisonGit(t, repo, "commit", "-am", "new context")
+	current := old
+	current.Mode, current.Ref = ModeRange, getHeadCommit(t, repo)
+	writeTestFile(t, repo, "context.txt", "dirty-worktree needle\n")
+	writeTestFile(t, repo, "extra.txt", "workspace-extra needle\n")
+	access, err := NewComparisonCodeAccess(current, old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider := &CodeSearchProvider{Access: access}
+	for _, side := range []string{"old", "new"} {
+		t.Run(side, func(t *testing.T) {
+			trace := filepath.Join(t.TempDir(), "git-trace")
+			t.Setenv("GIT_TRACE", trace)
+			got, err := provider.Execute(t.Context(), map[string]any{"search_text": "needle", "side": side, "file_patterns": []any{"context.txt", ":(exclude).env"}})
+			prefix := ""
+			if side == "old" {
+				prefix = "SIDE: old\nREVISION: " + old.Ref + "\n"
+			}
+			want := prefix + "File: context.txt\nMatch lines: 2\n10|needle first\n13|needle second\n\nContext (not matches): context.txt\n"
+			for number := 4; number <= 19; number++ {
+				if number != 10 && number != 13 {
+					want += fmt.Sprintf("%d~%s-context-%02d\n", number, side, number)
+				}
+			}
+			if err != nil || got != want {
+				t.Fatalf("pinned %s context = %q, %v; want %q", side, got, err, want)
+			}
+			data, err := os.ReadFile(trace)
+			if err != nil || strings.Count(string(data), "cat-file blob") != 1 || strings.Contains(string(data), ":.env") || strings.Contains(string(data), ":extra.txt") {
+				t.Fatalf("overlap must use one authorized blob read: %s, %v", data, err)
+			}
+		})
+	}
+}
+
+func TestCodeSearchContextEligibilityAndOptionalFailure(t *testing.T) {
+	repo := setupTestRepo(t)
+	writeTestFile(t, repo, "context.txt", "before\nneedle\nneedle\nneedle\nneedle\nafter\n")
+	comparisonGit(t, repo, "add", "context.txt")
+	comparisonGit(t, repo, "commit", "-m", "context eligibility")
+	for _, test := range []struct {
+		name, query string
+		mode        ReviewMode
+		omitted     bool
+		want        string
+	}{
+		{"broad", "needle", ModeCommit, false, "File: context.txt\nMatch lines: 4\n2|needle\n3|needle\n4|needle\n5|needle\n\n"},
+		{"no_match", "absent", ModeCommit, false, wantLiteralSearchMiss},
+		{"workspace", "before", ModeWorkspace, false, "File: context.txt\nMatch lines: 1\n1|before\n\n"},
+		{"omitted", "before", ModeCommit, true, "File: context.txt\nMatch lines: 1\n1|before\n\n"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			reader := &FileReader{RepoDir: repo, Mode: test.mode}
+			if test.mode == ModeCommit {
+				reader.Ref = getHeadCommit(t, repo)
+			}
+			if test.omitted {
+				reader.Omitted = model.SnapshotOmissions{"context.txt": true}
+			}
+			trace := filepath.Join(t.TempDir(), "git-trace")
+			t.Setenv("GIT_TRACE", trace)
+			got, err := NewCodeSearch(reader).Execute(t.Context(), map[string]any{"search_text": test.query, "file_patterns": []any{"context.txt"}})
+			if err != nil || got != test.want {
+				t.Fatalf("got %q, %v; want %q", got, err, test.want)
+			}
+			data, err := os.ReadFile(trace)
+			if err != nil || strings.Count(string(data), "built-in: git ") != 1 || strings.Contains(string(data), "cat-file") {
+				t.Fatalf("ineligible/denied context performed an extra Git read: %s, %v", data, err)
+			}
+		})
+	}
+}
+
+func TestCodeSearchContextByteCapAndWholeUTF8Lines(t *testing.T) {
+	repo := setupTestRepo(t)
+	line := strings.Repeat("\u754c", 200)
+	rows := []string{line, line, "needle", "HUGE-OMITTED" + strings.Repeat("x", 1<<20), "after-huge", "invalid-\xff", line, line, line}
+	for _, path := range []string{"a.txt", "b.txt", "c.txt"} {
+		writeTestFile(t, repo, path, strings.Join(rows, "\n"))
+	}
+	comparisonGit(t, repo, "add", ".")
+	comparisonGit(t, repo, "commit", "-m", "bounded context")
+	provider := NewCodeSearch(&FileReader{RepoDir: repo, Mode: ModeCommit, Ref: getHeadCommit(t, repo)})
+	got, err := provider.Execute(t.Context(), map[string]any{"search_text": "needle"})
+	start := strings.Index(got, "Context (not matches): ")
+	if err != nil || start < 0 || len(got[start:]) > 4096 || len(got[start:]) < 3000 || !utf8.ValidString(got) || strings.Count(got, "Match lines: 1\n3|needle\n") != 3 || !strings.Contains(got, "5~after-huge\n") || strings.Contains(got, "HUGE-OMITTED") || strings.Contains(got, "invalid-") {
+		t.Fatalf("invalid bounded context: bytes=%d start=%d output=%q err=%v", len(got), start, got, err)
+	}
+	for row := range strings.SplitSeq(got[start:], "\n") {
+		if strings.HasPrefix(row, "Context (not matches): ") || row == "" {
+			continue
+		}
+		_, text, ok := strings.Cut(row, "~")
+		if !ok || (text != line && text != "after-huge") {
+			t.Fatalf("partial or matched context line: %q", row)
+		}
+	}
+}
+
+func TestCodeSearchPinnedContextCancellation(t *testing.T) {
+	repo := setupTestRepo(t)
+	provider := NewCodeSearch(&FileReader{RepoDir: repo, Mode: ModeCommit, Ref: getHeadCommit(t, repo)})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	got, err := provider.Execute(ctx, map[string]any{"search_text": "Hello"})
+	if got != "" || !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled pinned search = %q, %v", got, err)
+	}
+}
+
+func TestCodeSearchPinnedProtectedSibling(t *testing.T) {
+	repo := setupTestRepo(t)
+	writeTestFile(t, repo, ".env", "access-key\nneedle\n")
+	comparisonGit(t, repo, "add", "-f", ".env")
+	comparisonGit(t, repo, "commit", "-m", "fixture")
+	p := NewCodeSearch(&FileReader{RepoDir: repo, Mode: ModeCommit, Ref: getHeadCommit(t, repo), Runner: gitcmd.New(1)})
+	got, err := p.Execute(t.Context(), map[string]any{"search_text": "needle"})
+	if err != nil || strings.Contains(got, "access-key") || strings.Contains(got, ".env") {
+		t.Fatalf("protected data leaked: %q, %v", got, err)
 	}
 }

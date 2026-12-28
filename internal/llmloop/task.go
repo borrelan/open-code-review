@@ -16,19 +16,25 @@ const (
 	Continue ToolAction = iota
 	Complete
 	Fail
+	CommentAccepted
+	CompleteReview
 )
 
 type ToolOutcome struct {
-	Content string
-	Action  ToolAction
+	ObservedRead bool
+	Receipt      string
+	Content      string
+	Action       ToolAction
 }
 
 type ToolExecutor func(context.Context, string, llm.ToolCall, *session.TaskRecord, string) ToolOutcome
 
 type ToolCallResult struct {
-	ToolCallID string
-	Name       string
-	Result     string
+	ObservedRead bool
+	Receipt      string
+	ToolCallID   string
+	Name         string
+	Result       string
 }
 
 type MessageTemplate struct {
@@ -48,6 +54,8 @@ type GracePolicy struct {
 }
 
 type Task struct {
+	// BindTools specializes a request without changing definitions shared by concurrent groups.
+	BindTools            func(context.Context, []llm.ToolDef) []llm.ToolDef
 	MainTaskType         session.TaskType
 	ToolDefs             []llm.ToolDef
 	ExecuteTool          ToolExecutor

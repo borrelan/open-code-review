@@ -6,7 +6,9 @@ package agent
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -120,7 +122,7 @@ func codeCommentResponse(path string) *llm.ChatResponse {
 // TestBuildGroupFilterCommentsJSON covers the group-level serialization: the
 // filter sees one flat, globally indexed list spanning every file in the group,
 // so each entry must carry its own path — that is what lets the model tell which
-// diff a candidate comment belongs to, and what parseFilterToolCalls' c-N indices
+// diff a candidate comment belongs to, and what parseFilterDecision's c-N indices
 // are resolved against.
 func TestBuildGroupFilterCommentsJSON(t *testing.T) {
 	tests := []struct {
@@ -240,7 +242,7 @@ func TestParseFilterResponse(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := parseFilterResponse(tt.raw, tt.total)
+			got, _ := parseFilterDecision(nil, tt.raw, tt.total, false)
 			if tt.wantSet == nil {
 				if got != nil {
 					t.Errorf("expected nil, got %v", got)
@@ -330,7 +332,7 @@ func TestParseFilterToolCalls(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := parseFilterToolCalls(tt.calls, tt.total)
+			got, _ := parseFilterDecision(tt.calls, "", tt.total, false)
 			if tt.wantSet == nil {
 				if got != nil {
 					t.Errorf("expected nil, got %v", got)
@@ -1339,5 +1341,226 @@ func TestAgent_TokenAccumulation(t *testing.T) {
 	}
 	if a.TotalOutputTokens() != 5 {
 		t.Errorf("TotalOutputTokens = %d, want 5", a.TotalOutputTokens())
+	}
+}
+
+func TestScopedFilterDecision(t *testing.T) {
+	const reject = "report_incorrect_comments"
+	const approve = "approve_all_comments"
+	for _, tc := range []struct {
+		name, tool, args, text string
+		want                   int
+	}{
+		{"explicit approval", approve, "{}", "", 0},
+		{"approval with reason", approve, `{"reason":"c-0 is supported by the diff."}`, "", 0},
+		{"approval with blank reason", approve, `{"reason":" "}`, "", -1},
+		{"approval with structured reason", approve, `{"reason":{"comment_ids":["c-0"]}}`, "", -1},
+		{"approval with reason and removals", approve, `{"reason":"keep","comment_ids":["c-0"]}`, "", -1},
+		{"approval with explanation", approve, `{"analysis":["both supported"]}`, "", 0},
+		{"approval redundant empty ids", approve, `{"comment_ids":[]}`, "", 0},
+		{"approval encoded empty ids", approve, `{"analysis":"both supported","comment_ids":"[ ]"}`, "", 0},
+		{"approval encoded conflict", approve, `{"comment_ids":"[\"c-1\"]"}`, "", -1},
+		{"approval null ids", approve, `{"comment_ids":null}`, "", -1},
+		{"approval encoded null", approve, `{"comment_ids":"null"}`, "", -1},
+		{"approval duplicate keys", approve, `{"comment_ids":["c-1"],"comment_ids":[]}`, "", -1},
+		{"removal encoded ids", reject, `{"analysis":"unsupported","comment_ids":"[\"c-1\"]"}`, "", 1},
+		{"removal encoded unknown", reject, `{"analysis":"unsupported","comment_ids":"[\"c-8\"]"}`, "", -1},
+		{"removal duplicate keys", reject, `{"analysis":"unsupported","comment_ids":["c-0"],"comment_ids":["c-1"]}`, "", -1},
+		{"removal mixed aliases", reject, `{"analysis":"unsupported","comment_ids":["c-1"],"incorrect_comment_ids":["c-0"]}`, "", -1},
+		{"invalid approval", approve, "null", "[]", -1},
+		{"contradictory approval", approve, `{"comment_ids":["c-0"]}`, "", -1},
+		{"wrong decision tool", "file_read", "{}", "[]", -1},
+		{"missing analysis", reject, `{"comment_ids":["c-0"]}`, "", -1},
+		{"empty analysis", reject, `{"analysis":[" "],"comment_ids":["c-0"]}`, "", -1},
+		{"empty removals", reject, `{"analysis":["remove"],"comment_ids":[]}`, "", -1},
+		{"suffix", reject, `{"analysis":["remove"],"comment_ids":["c-0tail"]}`, "", -1},
+		{"duplicate", reject, `{"analysis":["remove"],"comment_ids":["c-0","c-0"]}`, "", -1},
+		{"partial invalid", reject, `{"analysis":["remove"],"comment_ids":["c-1","c-2"]}`, "", -1},
+		{"combined analysis", reject, `{"analysis":"c-0 supported\n\nc-1 preference","comment_ids":["c-1"]}`, "", 1},
+		{"blank explanation", reject, `{"analysis":" \n","comment_ids":["c-1"]}`, "", -1},
+		{"object explanation", reject, `{"analysis":{"reason":"remove"},"comment_ids":["c-1"]}`, "", -1},
+		{"mixed explanation", reject, `{"analysis":["remove",42],"comment_ids":["c-1"]}`, "", -1},
+		{"combined invalid ids", reject, `{"analysis":"remove","comment_ids":["c-1","c-9"]}`, "", -1},
+		{"valid last id", reject, `{"analysis":["remove"],"comment_ids":["c-1"]}`, "", 1},
+		{"invalid JSON", reject, "{", "[]", -1},
+		{"null text", "", "", "null", -1},
+		{"text with invalid id", "", "", `["c-1","c--1"]`, -1},
+		{"bare text removal", "", "", `["c-1"]`, -1},
+		{"bare text approval", "", "", "[]", -1},
+		{"fenced text removal", "", "", "```json\n[\"c-1\"]\n```", -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls []llm.ToolCall
+			if tc.tool != "" {
+				calls = []llm.ToolCall{{Function: llm.FunctionCall{Name: tc.tool, Arguments: tc.args}}}
+			}
+			got, correction := parseFilterDecision(calls, tc.text, 2, true)
+			if len(calls) == 0 && correction != missingDecision {
+				t.Fatalf("expected explicit decision correction, got %q", correction)
+			}
+			_, last := got[1]
+			if (tc.want < 0) != (got == nil) || tc.want >= 0 && (len(got) != tc.want || last != (tc.want == 1)) {
+				t.Fatalf("unexpected decision: %#v", got)
+			}
+		})
+	}
+}
+
+func TestResolveConflictingFindings(t *testing.T) {
+	const keep = `{"id":"c-1","decision":"keep","reason":"second issue is independently supported"}`
+	const remove = `{"id":"c-0","decision":"remove","reason":"first claim contradicted"}`
+	for _, tc := range []struct {
+		name, rows string
+		ok         bool
+	}{
+		{"different verdicts", keep + "," + remove, true},
+		{"missing", remove, false},
+		{"duplicate", keep + "," + keep, false},
+		{"unknown", keep + `,{"id":"c-2","decision":"remove","reason":"not a candidate"}`, false},
+		{"unresolved", keep + `,{"id":"c-0","decision":"unresolved","reason":"missing evidence"}`, false},
+		{"blank", keep + `,{"id":"c-0","decision":"remove","reason":" "}`, false},
+		{"duplicate key", keep + `,{"id":"c-0","decision":"keep","decision":"remove","reason":"contradictory"}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			call := llm.ToolCall{Function: llm.FunctionCall{Name: "resolve_review_conflict", Arguments: `{"decisions":[` + tc.rows + `]}`}}
+			got := resolveFilterConflict([]llm.ToolCall{call}, 2)
+			if !tc.ok && got != nil {
+				t.Fatalf("partial decision applied %v", got)
+			}
+			if _, removed := got[0]; tc.ok && (!removed || len(got) != 1) {
+				t.Fatalf("wrong removal %v", got)
+			}
+			if resolveFilterConflict([]llm.ToolCall{call, call}, 2) != nil {
+				t.Fatal("competing resolutions accepted")
+			}
+		})
+	}
+}
+
+func TestQuickRoundAndPendingBatches(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	tpl := budgetAgentTestTemplate()
+	tpl.MaxReviewRounds = 2
+	tpl.ApplyQuickScope()
+	g := FileGroup{Diffs: []model.Diff{{NewPath: "x.go", OldPath: "x.go", Diff: "@@ -1 +1 @@\n-return n <= 10\n+return n < 10"}}}
+	done := agentTaskDoneResponse()
+	done.Choices[0].Message.ToolCalls[0].Function.Arguments = `{"state":"DONE","assessments":[{"path":"x.go","assessment":"checked boundary"}]}`
+	decision := func(rows string) *llm.ChatResponse {
+		resp := agentTaskDoneResponse()
+		resp.Choices[0].Message.ToolCalls[0].Function = llm.FunctionCall{Name: "verify_findings", Arguments: `{"decisions":[` + rows + `]}`}
+		return resp
+	}
+	const verified = `{"id":"c-0","decision":"verified","reason":"boundary changed","change":"+return n < 10","witness":"return n <= 10"}`
+	first := decision(verified + `,{"id":"c-1","decision":"disproven","reason":"guard present"},{"id":"c-2","decision":"unresolved","reason":"missing caller"}`)
+	for _, mode := range []string{"execution", "sequential batches"} {
+		t.Run(mode, func(t *testing.T) {
+			client := &fakeAgentClient{responses: []*llm.ChatResponse{done, first, done, first}}
+			a := New(Args{Quick: true, ScopedGroups: true, Template: tpl, LLMClient: client,
+				ReviewMode: session.ReviewModeRange, SealedInput: &diff.InputResolution{ResolvedHead: strings.Repeat("a", 40)},
+				MainToolDefs: []llm.ToolDef{{Type: "function", Function: llm.FunctionDef{Name: "task_done"}}}})
+			t.Cleanup(func() { _ = a.Session().Finalize() })
+			for _, claim := range []string{"supported", "rejected", "open"} {
+				a.pending.Add(model.LlmComment{Path: "x.go", Content: claim})
+			}
+			if mode == "execution" {
+				ok, stop, err := a.executeGroupSubtask(t.Context(), g)
+				got := a.args.CommentCollector.Comments()
+				if err != nil || !ok || stop != nil || client.calls != 2 || len(got) != 1 || got[0].Content != "supported" || tpl.ReviewRounds() != 2 {
+					t.Fatalf("ok=%v stop=%v err=%v calls=%d comments=%v", ok, stop, err, client.calls, got)
+				}
+				return
+			}
+			client.responses = []*llm.ChatResponse{first, decision(verified)}
+			a.pending.Add(model.LlmComment{Path: "other.go", Content: "unrelated"})
+			a.args.CommentCollector.Add(model.LlmComment{Path: "x.go", Content: "prior"})
+			verify := func() bool {
+				counts := map[string]int{"x.go": a.args.CommentCollector.Snapshot()}
+				return a.filterGroupRound(t.Context(), g, counts, counts, "", "", nil, false)
+			}
+			if !verify() {
+				t.Fatal("confirmed offset hid pending candidates")
+			}
+			a.pending.Add(model.LlmComment{Path: "x.go", Content: "fresh"})
+			if !verify() || !verify() || client.calls != 2 {
+				t.Fatalf("expected one verification per nonempty batch, got %d", client.calls)
+			}
+			got := a.args.CommentCollector.Comments()
+			left := a.pending.Comments()
+			if len(got) != 3 || got[0].Content != "prior" || got[1].Content != "supported" || got[2].Content != "fresh" || len(left) != 1 || left[0].Path != "other.go" {
+				t.Fatalf("confirmed=%v pending=%v", got, left)
+			}
+		})
+	}
+}
+
+func TestRevisionReuse(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("OCR_HOME", dir)
+	id := "11111111-1111-4111-8111-111111111111"
+	old, head, base := strings.Repeat("a", 40), strings.Repeat("b", 40), strings.Repeat("c", 40)
+	a := New(Args{RepoDir: dir, From: base, To: "pr", Quick: true, ScopedGroups: true, Model: "m", Provider: "p", CommentCollector: tool.NewCommentCollector()})
+	defer a.session.Finalize()
+	a.repoRemoteIdentity = "origin"
+	a.inputResolution.ResolvedBase = base
+	a.inputResolution.ResolvedHead = head
+	changes := []model.Diff{}
+	m := session.RunManifest{SchemaVersion: session.ManifestSchemaVersion, RunID: id, Operation: session.OperationReview, TerminalState: session.StatePartial,
+		Input:     session.ManifestInput{Mode: session.InputModeRange, ResolvedBase: base, ResolvedHead: old},
+		Execution: session.ManifestExecution{Provider: "p", Model: "m", RuntimeConfigSHA256: a.runtimeConfigSHA256()}}
+	m.Repository.IdentitySHA256 = fmt.Sprintf("%x", sha256.Sum256([]byte("origin")))
+	journal, _ := session.SessionFilePath(dir, id)
+	if err := os.MkdirAll(filepath.Dir(journal), 0700); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	for _, name := range []string{"clean", "related", "changed", "failed", "finding"} {
+		d := model.Diff{OldPath: name, NewPath: name, Diff: "+a"}
+		fp := reviewItemFingerprint(session.ReviewModeRange, d)
+		item := session.CoverageItem{Fingerprint: fp, Path: name, ItemID: fp}
+		m.Coverage.Selected = append(m.Coverage.Selected, item)
+		if name != "failed" {
+			m.Coverage.Completed = append(m.Coverage.Completed, item)
+		} else {
+			m.Coverage.Failed = append(m.Coverage.Failed, item)
+		}
+		row := map[string]any{"type": "review_item_done", "sessionId": id, "filePath": name, "oldPath": name, "newPath": name, "fingerprint": fp}
+		if name == "finding" {
+			row["comments"] = []model.LlmComment{{Path: name, Content: "recheck"}}
+		}
+		if err := enc.Encode(row); err != nil {
+			t.Fatal(err)
+		}
+		if name == "changed" {
+			d.Diff = "+b"
+		}
+		changes = append(changes, d)
+	}
+	if err := enc.Encode(map[string]any{"type": "session_end", "sessionId": id, "run_manifest": m}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(journal, buf.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "paths.json")
+	t.Setenv("OCR_REVISION_PATHS", file)
+	t.Setenv("OCR_REVISION_SESSION", id)
+	t.Setenv("OCR_REVISION_HEAD", old)
+	if err := os.WriteFile(file, []byte(`["clean","changed","failed","finding"]`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a.args.Model = "other"
+	if a.revisionParent() != nil {
+		t.Fatal("model drift")
+	}
+	a.args.Model = "m"
+	a.repoRemoteIdentity = "elsewhere"
+	if a.revisionParent() != nil {
+		t.Fatal("repository drift")
+	}
+	a.repoRemoteIdentity = "origin"
+	got := a.applyResume(changes)
+	if len(got) != 4 || got[0].NewPath != "related" || a.resumeInfo.ReusedFiles != 1 {
+		t.Fatalf("expected only clean reuse: %+v", got)
 	}
 }

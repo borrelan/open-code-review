@@ -65,20 +65,27 @@ func (p *FileReadDiffProvider) SetDiffMap(dm DiffMap) {
 
 func (p *FileReadDiffProvider) Tool() Tool { return FileReadDiff }
 
-func (p *FileReadDiffProvider) Execute(_ context.Context, args map[string]any) (string, error) {
+func (p *FileReadDiffProvider) Execute(ctx context.Context, args map[string]any) (string, error) {
+	return legacyReadResult(p.executeRead(ctx, args))
+}
+
+func (p *FileReadDiffProvider) executeRead(_ context.Context, args map[string]any) (string, error) {
 	pathArray, _ := args["path_array"].([]any)
 	if len(pathArray) == 0 {
-		return "Error: no files found", nil
+		return invalidRead("Error: no files found")
 	}
 
 	var sb strings.Builder
 	var missing []string
+	invalid := false
 	for _, item := range pathArray {
 		path, ok := item.(string)
 		if !ok {
+			invalid = true
 			continue
 		}
 		if err := p.Omitted.ReadError(path); err != nil {
+			invalid = true
 			fmt.Fprintf(&sb, "Error: %s\n", err)
 			continue
 		}
@@ -94,6 +101,7 @@ func (p *FileReadDiffProvider) Execute(_ context.Context, args map[string]any) (
 	}
 
 	if len(missing) > 0 {
+		invalid = true
 		if sb.Len() > 0 {
 			sb.WriteString("\n")
 		}
@@ -102,7 +110,10 @@ func (p *FileReadDiffProvider) Execute(_ context.Context, args map[string]any) (
 
 	result := sb.String()
 	if result == "" {
-		return "Error: diff not found for the requested paths", nil
+		return invalidRead("Error: diff not found for the requested paths")
+	}
+	if invalid {
+		return invalidRead(result)
 	}
 	return result, nil
 }

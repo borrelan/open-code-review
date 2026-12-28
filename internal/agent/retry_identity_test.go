@@ -12,6 +12,7 @@ import (
 	"github.com/alibaba/open-code-review/internal/llm"
 	"github.com/alibaba/open-code-review/internal/model"
 	"github.com/alibaba/open-code-review/internal/session"
+	"github.com/alibaba/open-code-review/internal/session/sessiontest"
 	"github.com/alibaba/open-code-review/internal/tool"
 )
 
@@ -106,7 +107,7 @@ func TestExecuteGroupPlanPhase_Identity(t *testing.T) {
 
 			// The report joins against the session JSONL, so the meta must match
 			// the record that was actually written, not merely look plausible.
-			recs := sess.GetOrCreateFileSession(groupKey).TaskRecords[session.PlanTask]
+			recs := sessiontest.Records(t, sess, groupKey)[session.PlanTask]
 			if len(recs) != 1 {
 				t.Fatalf("session holds %d plan records, want 1", len(recs))
 			}
@@ -158,7 +159,7 @@ func TestExecuteReviewFilter_Identity(t *testing.T) {
 		t.Errorf("meta = %+v, want %+v", meta, want)
 	}
 
-	recs := sess.GetOrCreateFileSession("a.go").TaskRecords[session.ReviewFilterTask]
+	recs := sessiontest.Records(t, sess, "a.go")[session.ReviewFilterTask]
 	if len(recs) != 1 {
 		t.Fatalf("session holds %d review filter records, want 1", len(recs))
 	}

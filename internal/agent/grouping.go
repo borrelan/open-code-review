@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/alibaba/open-code-review/internal/config/template"
+	"github.com/alibaba/open-code-review/internal/evidence"
 	"github.com/alibaba/open-code-review/internal/llm"
 	"github.com/alibaba/open-code-review/internal/model"
 	"github.com/alibaba/open-code-review/internal/session"
@@ -86,10 +87,12 @@ type groupDiffsResult struct {
 // When non-nil, callGroupingLLM writes an LLM request/response record into the
 // session history so the grouping call is visible in retry reports and viewers.
 type groupingSessionOpts struct {
-	promptFits func([]model.Diff) bool
-	session    *session.SessionHistory
-	provider   string
-	model      string
+	quick         bool
+	localEvidence *evidence.Bundle
+	promptFits    func([]model.Diff) bool
+	session       *session.SessionHistory
+	provider      string
+	model         string
 }
 
 func groupDiffs(ctx context.Context, diffs []model.Diff, client llm.LLMClient, modelName string, tpl template.Template, tokenLimit int, sessOpts *groupingSessionOpts) groupDiffsResult {
@@ -110,11 +113,12 @@ func groupDiffs(ctx context.Context, diffs []model.Diff, client llm.LLMClient, m
 	if analysis == nil || ctx.Err() != nil {
 		return groupDiffsResult{groups: toSingleFileGroups(diffs)}
 	}
+	analysis.quick = sessOpts != nil && sessOpts.quick
 	local, certain := analysis.localGroups(tpl, totalChanged)
 	if sessOpts != nil && tokenLimit > 0 {
 		analysis.promptFits = sessOpts.promptFits
 	}
-	ask := !certain && client != nil && tpl.GroupingTask != nil && len(tpl.GroupingTask.Messages) > 0
+	ask := !analysis.quick && !certain && client != nil && tpl.GroupingTask != nil && len(tpl.GroupingTask.Messages) > 0
 	candidates := 0
 	if ask {
 		candidates = len(diffs)
@@ -168,15 +172,42 @@ func callGroupingLLM(ctx context.Context, diffs []model.Diff, client llm.LLMClie
 			groups = nil
 			err = fmt.Errorf("grouping LLM panicked: %v", r)
 			if rec != nil {
-				rec.Response = nil
 				rec.SetError(err, time.Since(startTime))
 			}
 		}
 	}()
 
+	maxTokens := tpl.CompletionTokenLimit()
+	if maxTokens <= 0 {
+		maxTokens = 4096
+	}
+
+	// Every valid partition must name every index. If even a flat list
+	// exceeds the configured output capacity, keep the local partition.
+	if len(diffs) > maxEvidenceFiles {
+		var indexes strings.Builder
+		for i := range diffs {
+			if i != 0 {
+				indexes.WriteByte(',')
+			}
+			fmt.Fprint(&indexes, i)
+		}
+		if llm.CountTokensForModel(indexes.String(), modelName) > maxTokens {
+			return nil, nil, fmt.Errorf("grouping indices exceed completion capacity")
+		}
+	}
 	messages := groupingMessages(diffs, tpl, tokenLimit, hints)
 	if messages == nil {
 		return nil, nil, fmt.Errorf("grouping prompt has no user file list")
+	}
+	if sessOpts != nil && sessOpts.localEvidence != nil {
+		messageLimit := tokenLimit
+		if tokenLimit > 0 {
+			messageLimit -= groupingPromptTokens(messages) - countMessagesTokens(messages)
+		}
+		if tokenLimit <= 0 || messageLimit > 0 {
+			messages = fitLocalEvidence(messages, diffs, sessOpts.localEvidence, messageLimit)
+		}
 	}
 	if tokenLimit > 0 && groupingPromptTokens(messages) > tokenLimit {
 		return nil, nil, fmt.Errorf("grouping request exceeds prompt budget")
@@ -199,11 +230,6 @@ func callGroupingLLM(ctx context.Context, diffs []model.Diff, client llm.LLMClie
 			TaskType:  string(session.GroupingTask),
 			RequestNo: rec.RequestNo,
 		})
-	}
-
-	maxTokens := tpl.CompletionTokenLimit()
-	if maxTokens <= 0 {
-		maxTokens = 4096
 	}
 
 	resp, err := client.CompletionsWithCtx(ctx, llm.ChatRequest{

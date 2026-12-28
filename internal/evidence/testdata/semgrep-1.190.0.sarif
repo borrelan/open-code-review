@@ -1,0 +1,20 @@
+{
+  "$schema": "https://docs.oasis-open.org/sarif/sarif/v2.1.0/os/schemas/sarif-schema-2.1.0.json",
+  "version": "2.1.0",
+  "runs": [{
+    "tool": {"driver": {
+      "name": "Semgrep OSS",
+      "semanticVersion": "1.190.0",
+      "rules": [{"id": "fixture-print", "defaultConfiguration": {"level": "warning"}}]
+    }},
+    "invocations": [{"executionSuccessful": true, "toolExecutionNotifications": []}],
+    "results": [{
+      "ruleId": "fixture-print",
+      "message": {"text": "Fixture print diagnostic"},
+      "locations": [{"physicalLocation": {
+        "artifactLocation": {"uri": "sample.py", "uriBaseId": "%SRCROOT%"},
+        "region": {"startLine": 1, "endLine": 1, "startColumn": 1, "endColumn": 13, "snippet": {"text": "print(\"new\")"}}
+      }}]
+    }]
+  }]
+}

@@ -16,6 +16,7 @@ import (
 	"github.com/alibaba/open-code-review/internal/behaviortask"
 	"github.com/alibaba/open-code-review/internal/config/template"
 	"github.com/alibaba/open-code-review/internal/diff"
+	"github.com/alibaba/open-code-review/internal/evidence"
 	"github.com/alibaba/open-code-review/internal/llm"
 	"github.com/alibaba/open-code-review/internal/pathutil"
 	"github.com/alibaba/open-code-review/internal/session"
@@ -47,20 +48,50 @@ type analysisRequest struct {
 	maxTokens                           int
 	budget                              int64
 	timeout                             time.Duration
+	localEvidence                       *evidence.Bundle
 }
 
 func analysisInputForReview(cc *commonContext, opts reviewOptions, runtime *llmRuntime, reviewID string, resolution diff.InputResolution) analysisRequest {
 	input := behaviortask.Input{RepoDir: cc.RepoDir, Mode: reviewModeFromOptions(opts), Resolution: resolution, GitRunner: cc.GitRunner}
+	var localEvidence *evidence.Bundle
 	if cc.FileFilter != nil {
 		input.ExcludePatterns = append([]string(nil), cc.FileFilter.Exclude...)
 	}
 	if opts.background != "" {
 		input.Contexts = []behaviortask.Context{{ID: "background", Kind: "background", Source: "review background input", CollectedAt: time.Now().UTC().Format(time.RFC3339), Content: opts.background}}
 	}
+	if bundle := opts.evidenceBundle(); bundle != nil {
+		originalDigest := bundle.Digest()
+		paths := make([]string, 0)
+		var excludes []string
+		if cc.FileFilter != nil {
+			excludes = cc.FileFilter.Exclude
+		}
+		bundle = bundle.FilterPaths(func(path string) bool { return behaviortask.IsAuthorizedSourcePath(path, excludes) })
+		localEvidence = bundle
+		for _, check := range bundle.Checks {
+			for _, finding := range check.Findings {
+				if behaviortask.IsAuthorizedSourcePath(finding.Path, excludes) {
+					paths = append(paths, finding.Path)
+				}
+			}
+		}
+		for _, document := range bundle.Documents {
+			if behaviortask.IsAuthorizedSourcePath(document.Path, excludes) {
+				paths = append(paths, document.Path)
+			}
+		}
+		input.Contexts = append(input.Contexts, behaviortask.Context{
+			ID: "local-analyzer-evidence", Kind: "background", Source: "local analyzer bundle " + originalDigest,
+			Revision: resolution.ResolvedHead, CollectedAt: time.Now().UTC().Format(time.RFC3339),
+			Content: bundle.Context(paths, 12*1024),
+		})
+	}
 	return analysisRequest{
 		input: input, endpoint: runtime.Endpoint, rawHolder: runtime.RawHolder, maxTokens: cc.Template.MaxTokens,
 		model: runtime.Model, provider: runtime.Provider, language: runtime.RuntimeConfig.Language,
-		reviewID: reviewID, budget: int64(opts.analysisMaxTokensBudget), timeout: time.Duration(opts.concurrentTaskTimeout) * time.Minute,
+		localEvidence: localEvidence,
+		reviewID:      reviewID, budget: int64(opts.analysisMaxTokensBudget), timeout: time.Duration(opts.concurrentTaskTimeout) * time.Minute,
 	}
 }
 
@@ -140,6 +171,7 @@ func (execution *analysisExecution) prepare(ctx context.Context, request analysi
 	client := llm.NewLLMClient(request.endpoint, execution.collector, request.rawHolder)
 	execution.runner, err = behaviortask.NewRunner(ctx, behaviortask.Deps{LLMClient: client, Model: request.model, Language: request.language,
 		Template: tpl, Artifacts: execution.artifacts, ReportID: request.reviewID, MaxTokensBudget: request.budget,
+		LocalEvidence: request.localEvidence,
 		NewRequestMeta: func(key string, taskType session.TaskType, requestNo int) llm.RequestMeta {
 			return llm.RequestMeta{Provider: request.provider, Model: request.model, FilePath: key, TaskType: string(taskType), RequestNo: requestNo}
 		},

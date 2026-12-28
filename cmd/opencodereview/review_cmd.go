@@ -44,6 +44,14 @@ type reviewOptions struct {
 	outputPath              string
 	background              string
 	backgroundFile          string
+	evidencePath            string
+	collectEvidence         bool
+	analysisImage           string
+	checksProfile           string
+	policyRef               string
+	evidenceArtifacts       string
+	reuseEvidence           string
+	localEvidence           *reviewEvidence
 	provider                string
 	model                   string
 	concurrency             int
@@ -52,6 +60,7 @@ type reviewOptions struct {
 	maxGitProcs             int
 	maxTokens               int
 	maxTokensBudget         int
+	quick                   bool
 	effort                  string
 	plan                    bool
 	noFilter                bool
@@ -127,6 +136,11 @@ func init() {
 }
 
 func executeReviewContext(ctx context.Context, opts reviewOptions) (retErr error) {
+	if opts.collectEvidence {
+		if err := validateCollectionHost(opts.repoDir); err != nil {
+			return err
+		}
+	}
 	out, closeOut, err := resolveOutputWriter(opts.outputPath, opts.outputFormat)
 	if err != nil {
 		return err
@@ -154,6 +168,9 @@ func executeReviewContext(ctx context.Context, opts reviewOptions) (retErr error
 		return err
 	}
 	cc.Template.MaxToolRequestTimes = resolveReviewMaxTools(cc.Template.MaxToolRequestTimes, opts.maxTools)
+	if opts.quick {
+		cc.Template.ApplyQuickScope()
+	}
 	if !opts.plan {
 		cc.Template.PlanTask = nil
 	}
@@ -169,6 +186,10 @@ func executeReviewContext(ctx context.Context, opts reviewOptions) (retErr error
 		return err
 	}
 	opts.background = bg
+	opts.localEvidence, err = loadReviewEvidence(ctx, cc, opts)
+	if err != nil {
+		return err
+	}
 
 	if opts.preview {
 		return runPreviewContext(ctx, cc, opts, out)
@@ -184,12 +205,14 @@ func executeReviewContext(ctx context.Context, opts reviewOptions) (retErr error
 	if err != nil {
 		return fmt.Errorf("MAIN_TASK.tools: %w", err)
 	}
+	mainToolDefs = availableReviewToolDefs(mainToolDefs, cc.RepoDir, opts.evidenceBundle())
 	var planToolDefs []llm.ToolDef
 	if plan := cc.Template.PlanTask; plan != nil {
 		planToolDefs, err = loadToolDefs(plan.ToolReferences)
 		if err != nil {
 			return fmt.Errorf("PLAN_TASK.tool_references: %w", err)
 		}
+		planToolDefs = availableReviewToolDefs(planToolDefs, cc.RepoDir, opts.evidenceBundle())
 	}
 	rt, err := loadLLMRuntime(cc.Template, llm.ResolveOptions{
 		Provider: opts.provider,
@@ -210,13 +233,16 @@ func executeReviewContext(ctx context.Context, opts reviewOptions) (retErr error
 		return err
 	}
 	cc.Template.ApplyEffort(effort)
+	if opts.quick {
+		cc.Template.MaxReviewRounds = 1
+	}
 
 	llmIdentity := &jsonLLMIdentity{
 		Provider: rt.Provider,
 		Model:    rt.Model,
 	}
 
-	codeTools, err := prepareReviewCodeTools(ctx, cc, opts, nil)
+	codeTools, err := prepareReviewCodeTools(ctx, cc, opts, opts.evidenceResolution())
 	if err != nil {
 		return fmt.Errorf("prepare code tools: %w", err)
 	}
@@ -239,12 +265,21 @@ func executeReviewContext(ctx context.Context, opts reviewOptions) (retErr error
 	if err != nil {
 		return err
 	}
-	tools := buildToolRegistryWithCodeAccess(rt.Collector, codeTools.reader, codeTools.access)
+	var tools *tool.Registry
+	if opts.quick {
+		tools = tool.NewRegistry()
+		tools.Register(&tool.CodeCommentProvider{Collector: rt.Collector})
+	} else {
+		tools = buildToolRegistryWithCodeAccess(rt.Collector, codeTools.reader, codeTools.access)
+		if bundle := opts.evidenceBundle(); bundle != nil {
+			tools.Register(&tool.EvidenceReadProvider{Bundle: bundle})
+		}
+	}
 
 	var mcpClients []*mcp.Client
-	if snapshot == nil {
+	if snapshot == nil && !opts.quick {
 		mcpClients = initMCPClients(ctx, rt.AppCfg, tools, cc.RepoDir, Version)
-	} else if rt.AppCfg != nil && len(rt.AppCfg.MCPServers) != 0 {
+	} else if !opts.quick && rt.AppCfg != nil && len(rt.AppCfg.MCPServers) != 0 {
 		fmt.Fprintln(os.Stderr, "[ocr] MCP tools are unavailable for workspace snapshots: their reads cannot be pinned to the captured revision.")
 	}
 	defer closeReviewMCPClients(mcpClients)
@@ -253,37 +288,33 @@ func executeReviewContext(ctx context.Context, opts reviewOptions) (retErr error
 	planToolDefs = append(planToolDefs, mcpToolDefs...)
 	mainToolDefs = append(mainToolDefs, mcpToolDefs...)
 
-	ag := agent.New(agent.Args{
-		AnalysisEnabled:       opts.analysis,
-		RepoDir:               cc.RepoDir,
-		From:                  opts.from,
-		To:                    opts.to,
-		Commit:                opts.commit,
-		ReviewMode:            reviewModeFromOptions(opts),
-		Template:              *cc.Template,
-		SystemRule:            cc.Resolver,
-		FileFilter:            cc.FileFilter,
-		LLMClient:             rt.Client,
-		RetryCollector:        rt.RetryCollector,
-		Tools:                 tools,
-		PlanToolDefs:          planToolDefs,
-		MainToolDefs:          mainToolDefs,
-		CommentCollector:      rt.Collector,
-		CommentWorkerPool:     agent.NewCommentWorkerPool(opts.concurrency),
-		MaxConcurrency:        opts.concurrency,
-		ConcurrentTaskTimeout: opts.concurrentTaskTimeout,
-		Model:                 rt.Model,
-		Provider:              rt.Provider,
-		EndpointSource:        rt.Source,
-		Background:            opts.background,
-		GitRunner:             cc.GitRunner,
-		Resume:                resumeState,
-		SealedInput:           codeTools.resolution,
-		WorkspaceSnapshot:     snapshot,
-		MaxTokensBudget:       int64(opts.maxTokensBudget),
-		SkipFilter:            opts.noFilter,
-		RuntimeConfig:         rt.RuntimeConfig,
-	})
+	args := reviewInputArgs(cc, opts, codeTools)
+	args.AnalysisEnabled = opts.analysis
+	args.LLMClient = rt.Client
+	args.RetryCollector = rt.RetryCollector
+	args.Tools = tools
+	if opts.quick {
+		defs, err := loadToolDefs(cc.Template.ReviewFilterTask.ToolReferences)
+		if err != nil {
+			return fmt.Errorf("verification tools: %w", err)
+		}
+		args.VerificationDefs = availableReviewToolDefs(defs, cc.RepoDir, opts.evidenceBundle())
+		args.VerificationAccess = codeTools.access
+	}
+	args.PlanToolDefs = planToolDefs
+	args.MainToolDefs = mainToolDefs
+	args.CommentCollector = rt.Collector
+	args.CommentWorkerPool = agent.NewCommentWorkerPool(opts.concurrency)
+	args.MaxConcurrency = opts.concurrency
+	args.ConcurrentTaskTimeout = opts.concurrentTaskTimeout
+	args.Model = rt.Model
+	args.Provider = rt.Provider
+	args.EndpointSource = rt.Source
+	args.Background = opts.background
+	args.Resume = resumeState
+	args.MaxTokensBudget = int64(opts.maxTokensBudget)
+	args.RuntimeConfig = rt.RuntimeConfig
+	ag := agent.New(args)
 
 	closeRaw := bindRawWriter(rt.RawHolder, cc.RepoDir, ag.Session())
 	defer closeRaw()
@@ -471,6 +502,30 @@ func loadReviewResumeState(repoDir string, opts reviewOptions) (*session.ResumeS
 	return state, nil
 }
 
+// Review and resume must agree on the selection and the completion policy,
+// including runs where no analyzer bundle is available.
+func reviewInputArgs(cc *commonContext, opts reviewOptions, setup *reviewCodeTools) agent.Args {
+	args := agent.Args{
+		Quick:         opts.quick,
+		ScopedGroups:  true,
+		SkipFilter:    opts.noFilter,
+		RepoDir:       cc.RepoDir,
+		From:          opts.from,
+		To:            opts.to,
+		Commit:        opts.commit,
+		ReviewMode:    reviewModeFromOptions(opts),
+		Template:      *cc.Template,
+		SystemRule:    cc.Resolver,
+		FileFilter:    cc.FileFilter,
+		GitRunner:     cc.GitRunner,
+		LocalEvidence: opts.evidenceBundle(),
+	}
+	if setup != nil {
+		args.SealedInput, args.WorkspaceSnapshot = setup.resolution, setup.snapshot
+	}
+	return args
+}
+
 // validateResumeIdentity rejects a resume whose input, rules, provider or model
 // no longer match the parent run.
 //
@@ -489,20 +544,7 @@ func validateResumeIdentity(ctx context.Context, cc *commonContext, opts reviewO
 	if state == nil {
 		return nil
 	}
-	args := agent.Args{
-		RepoDir:    cc.RepoDir,
-		From:       opts.from,
-		To:         opts.to,
-		Commit:     opts.commit,
-		ReviewMode: reviewModeFromOptions(opts),
-		Template:   *cc.Template,
-		SystemRule: cc.Resolver,
-		FileFilter: cc.FileFilter,
-		GitRunner:  cc.GitRunner,
-	}
-	if setup != nil {
-		args.SealedInput, args.WorkspaceSnapshot = setup.resolution, setup.snapshot
-	}
+	args := reviewInputArgs(cc, opts, setup)
 	sealed, err := agent.ResolveIdentity(ctx, args)
 	if err != nil {
 		return fmt.Errorf("resolve current input identity: %w", err)
@@ -639,6 +681,7 @@ func runPreviewContext(ctx context.Context, cc *commonContext, opts reviewOption
 	}
 	preview, err := agent.Preview(ctx, agent.Args{
 		WorkspaceSnapshot: snapshot,
+		SealedInput:       opts.evidenceResolution(),
 		RepoDir:           cc.RepoDir,
 		From:              opts.from,
 		To:                opts.to,
@@ -748,10 +791,13 @@ func buildToolRegistryWithCodeAccess(collector *tool.CommentCollector, fr *tool.
 	finder.Access = access
 	search := tool.NewCodeSearch(fr)
 	search.Access = access
+	astSearch := tool.NewASTSearch(fr)
+	astSearch.Access = access
 	reg.Register(reader)
 	reg.Register(finder)
 	reg.Register(tool.NewFileReadDiff(tool.DiffMap{}))
 	reg.Register(search)
+	reg.Register(astSearch)
 	reg.Register(&tool.CodeCommentProvider{Collector: collector})
 	return reg
 }

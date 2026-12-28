@@ -8,6 +8,8 @@
 
 # Visible change inventory and role scope
 
+Every row is a change. Modified means the path stayed the same and the content or metadata changed. Identify each material area before investigating details. Where diffs are not preloaded, request representative changed patches together with file_read_diff across those areas. Respect excluded_reason. Do not infer unchanged behavior from a missing patch.
+
 {{change_inventory}}
 
 # Available captured context

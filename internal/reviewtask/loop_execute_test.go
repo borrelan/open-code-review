@@ -15,6 +15,7 @@ import (
 	"github.com/alibaba/open-code-review/internal/llm"
 	"github.com/alibaba/open-code-review/internal/model"
 	"github.com/alibaba/open-code-review/internal/session"
+	"github.com/alibaba/open-code-review/internal/session/sessiontest"
 	"github.com/alibaba/open-code-review/internal/stdout"
 	"github.com/alibaba/open-code-review/internal/tool"
 )
@@ -53,7 +54,7 @@ func TestExecuteToolCall_DynamicExecuteError(t *testing.T) {
 	reg.Freeze()
 	r := NewRunner(Deps{Tools: reg, CommentCollector: tool.NewCommentCollector()})
 
-	rec := &session.TaskRecord{}
+	history, rec := sessiontest.NewRecord(t, "fixture.go")
 	cp := r.executeToolCall(context.Background(), "file.go", llm.ToolCall{
 		Function: llm.FunctionCall{Name: "dyn_fail", Arguments: `{"query":"needle"}`},
 	}, rec, "")
@@ -75,8 +76,9 @@ func TestExecuteToolCall_DynamicExecuteError(t *testing.T) {
 	if failure.Error != "boom" {
 		t.Errorf("failure details = %+v", failure)
 	}
-	if len(rec.ToolResults) != 1 || rec.ToolResults[0].OK || rec.ToolResults[0].Result != "boom" {
-		t.Errorf("session tool failure = %+v", rec.ToolResults)
+	toolResults := sessiontest.Records(t, history, "fixture.go")[session.MainTask][0].ToolResults
+	if len(toolResults) != 1 || toolResults[0].OK || toolResults[0].Result != "boom" {
+		t.Errorf("session tool failure = %+v", toolResults)
 	}
 }
 
@@ -89,7 +91,7 @@ func TestExecuteToolCall_DynamicSuccessRecordsResult(t *testing.T) {
 	reg.Freeze()
 	r := NewRunner(Deps{Tools: reg, CommentCollector: tool.NewCommentCollector()})
 
-	rec := &session.TaskRecord{}
+	history, rec := sessiontest.NewRecord(t, "fixture.go")
 	cp := r.executeToolCall(context.Background(), "file.go", llm.ToolCall{
 		Function: llm.FunctionCall{Name: "dyn_ok", Arguments: `{"k":"v"}`},
 	}, rec, "")
@@ -97,14 +99,15 @@ func TestExecuteToolCall_DynamicSuccessRecordsResult(t *testing.T) {
 	if cp.Data != "ok" {
 		t.Errorf("cp.Data = %q, want ok", cp.Data)
 	}
-	if len(rec.ToolResults) != 1 {
-		t.Fatalf("expected 1 recorded tool result, got %d", len(rec.ToolResults))
+	toolResults := sessiontest.Records(t, history, "fixture.go")[session.MainTask][0].ToolResults
+	if len(toolResults) != 1 {
+		t.Fatalf("expected 1 recorded tool result, got %d", len(toolResults))
 	}
-	if rec.ToolResults[0].ToolName != "dyn_ok" || rec.ToolResults[0].Result != "ok" {
-		t.Errorf("recorded result = %+v, want dyn_ok/ok", rec.ToolResults[0])
+	if toolResults[0].ToolName != "dyn_ok" || toolResults[0].Result != "ok" {
+		t.Errorf("recorded result = %+v, want dyn_ok/ok", toolResults[0])
 	}
-	if !rec.ToolResults[0].OK {
-		t.Errorf("successful result marked failed: %+v", rec.ToolResults[0])
+	if !toolResults[0].OK {
+		t.Errorf("successful result marked failed: %+v", toolResults[0])
 	}
 }
 

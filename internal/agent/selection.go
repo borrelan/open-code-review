@@ -94,7 +94,7 @@ func (a *Agent) staticExclusion(d model.Diff) ExcludeReason {
 		return ExcludeExtension
 	}
 
-	if allowedext.IsExcludedPath(path) {
+	if allowedext.IsReviewExcludedPath(path) {
 		return ExcludeDefaultPath
 	}
 

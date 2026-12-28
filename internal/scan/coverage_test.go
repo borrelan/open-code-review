@@ -19,6 +19,7 @@ import (
 	"github.com/alibaba/open-code-review/internal/model"
 	"github.com/alibaba/open-code-review/internal/reviewtask"
 	"github.com/alibaba/open-code-review/internal/session"
+	"github.com/alibaba/open-code-review/internal/session/sessiontest"
 	"github.com/alibaba/open-code-review/internal/stdout"
 	"github.com/alibaba/open-code-review/internal/tool"
 )
@@ -194,6 +195,11 @@ func TestWhyExcluded_AllBranches(t *testing.T) {
 			item:   model.ScanItem{Path: "vendor/dep.go", Content: "x"},
 			filter: &rules.FileFilter{Exclude: []string{"vendor/**"}},
 			want:   model.ExcludeUserRule,
+		},
+		{
+			name: "Markdown remains outside repository scans",
+			item: model.ScanItem{Path: "docs/README.md"},
+			want: model.ExcludeExtension,
 		},
 		{
 			name: "unsupported extension",
@@ -827,10 +833,11 @@ func TestRun_PlanThreshold(t *testing.T) {
 			if fileSession == nil {
 				t.Fatal("fixture.go must have a file session")
 			}
-			if got := len(fileSession.TaskRecords[session.PlanTask]); got != testCase.wantPlanCalls {
+			records := sessiontest.Records(t, agent.Session(), "fixture.go")
+			if got := len(records[session.PlanTask]); got != testCase.wantPlanCalls {
 				t.Errorf("PLAN_TASK calls = %d, want %d", got, testCase.wantPlanCalls)
 			}
-			mainRecords := fileSession.TaskRecords[session.MainTask]
+			mainRecords := records[session.MainTask]
 			if len(mainRecords) != 1 {
 				t.Fatalf("MAIN_TASK calls = %d, want 1", len(mainRecords))
 			}

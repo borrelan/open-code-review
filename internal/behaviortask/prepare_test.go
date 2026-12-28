@@ -94,7 +94,7 @@ func TestPartialCloneObjectReads(test *testing.T) {
 				assertMissing(false, ignore, changed, previous)
 			}
 			assertMissing(true, dependency)
-			code, err := prepareCodeTools(test.Context(), prepared)
+			code, err := prepareCodeTools(test.Context(), prepared, nil)
 			if err != nil {
 				test.Fatal(err)
 			}
@@ -139,7 +139,7 @@ func TestAnalysisGrepMissWithTransportNotice(test *testing.T) {
 	input.RepoDir = filepath.Join(test.TempDir(), "partial")
 	git(test, source, "clone", "--quiet", "--no-local", "--no-checkout", "--filter=blob:none", source, input.RepoDir)
 	git(test, input.RepoDir, "config", "remote.origin.uploadpack", "printf 'fixture transport notice\\n' >&2; exec git-upload-pack")
-	code, err := prepareCodeTools(test.Context(), input)
+	code, err := prepareCodeTools(test.Context(), input, nil)
 	if err != nil {
 		test.Fatal(err)
 	}
@@ -316,7 +316,7 @@ func TestChangeSelectionUsesHeadGitignore(test *testing.T) {
 			if !slices.Equal(paths(review), want) || !slices.Equal(paths(input.Diffs), want) {
 				test.Fatalf("review=%q analysis=%q want=%q", paths(review), paths(input.Diffs), want)
 			}
-			code, err := prepareCodeTools(test.Context(), input)
+			code, err := prepareCodeTools(test.Context(), input, nil)
 			if err != nil {
 				test.Fatal(err)
 			}
@@ -381,7 +381,7 @@ func TestPrepareSnapshotScope(test *testing.T) {
 	if err != nil {
 		test.Fatal(err)
 	}
-	code, err := prepareCodeTools(test.Context(), prepared)
+	code, err := prepareCodeTools(test.Context(), prepared, nil)
 	if err != nil {
 		test.Fatal(err)
 	}
@@ -422,7 +422,7 @@ func TestPrepareFixedInput(test *testing.T) {
 	if err != nil {
 		test.Fatal(err)
 	}
-	code, err := prepareCodeTools(test.Context(), prepared)
+	code, err := prepareCodeTools(test.Context(), prepared, nil)
 	if err != nil {
 		test.Fatal(err)
 	}
@@ -514,7 +514,7 @@ func TestPrepareRenameExclusion(test *testing.T) {
 	if err != nil {
 		test.Fatal(err)
 	}
-	code, err := prepareCodeTools(test.Context(), prepared)
+	code, err := prepareCodeTools(test.Context(), prepared, nil)
 	if err != nil {
 		test.Fatal(err)
 	}
@@ -546,7 +546,7 @@ func TestTrackedCredentialScopes(test *testing.T) {
 	if err != nil || len(prepared.Diffs) != 0 {
 		test.Fatalf("unchanged scope: %+v %v", prepared.Diffs, err)
 	}
-	code, err := prepareCodeTools(test.Context(), prepared)
+	code, err := prepareCodeTools(test.Context(), prepared, nil)
 	if err != nil {
 		test.Fatal(err)
 	}

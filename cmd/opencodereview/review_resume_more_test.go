@@ -259,11 +259,12 @@ func TestValidateResumeIdentity(t *testing.T) {
 	opts := reviewOptions{from: "HEAD~1", to: "HEAD"}
 
 	sealed, err := agent.ResolveIdentity(context.Background(), agent.Args{
-		RepoDir:    repoDir,
-		From:       opts.from,
-		To:         opts.to,
-		ReviewMode: reviewModeFromOptions(opts),
-		Template:   *cc.Template,
+		ScopedGroups: true,
+		RepoDir:      repoDir,
+		From:         opts.from,
+		To:           opts.to,
+		ReviewMode:   reviewModeFromOptions(opts),
+		Template:     *cc.Template,
 	})
 	if err != nil {
 		t.Fatalf("ResolveIdentity: %v", err)
@@ -277,6 +278,28 @@ func TestValidateResumeIdentity(t *testing.T) {
 	if state.Manifest == nil {
 		t.Fatal("parent manifest did not survive the round trip through session_end")
 	}
+
+	t.Run("legacy coverage cannot satisfy scoped review", func(t *testing.T) {
+		legacy, err := agent.ResolveIdentity(t.Context(), agent.Args{
+			RepoDir: repoDir, From: opts.from, To: opts.to, ReviewMode: reviewModeFromOptions(opts), Template: *cc.Template,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if legacy.Identity.SourceArtifactSHA256 != sealed.Identity.SourceArtifactSHA256 {
+			t.Fatal("fixture changed input")
+		}
+		id := writeVerifiableParent(t, repoDir, legacy.Identity, "anthropic", "claude")
+		parent, err := loadReviewResumeState(repoDir, reviewOptions{resume: id, from: opts.from, to: opts.to})
+		if err != nil {
+			t.Fatal(err)
+		}
+		before := countSessionFiles(t, repoDir)
+		err = validateResumeIdentity(t.Context(), cc, opts, &llmRuntime{Provider: "anthropic", Model: "claude"}, parent, nil)
+		if err == nil || !strings.Contains(err.Error(), "review rule identity changed") || countSessionFiles(t, repoDir) != before {
+			t.Fatalf("legacy coverage must be rejected before session creation: %v", err)
+		}
+	})
 
 	t.Run("same provider and model is accepted", func(t *testing.T) {
 		rt := &llmRuntime{Provider: "anthropic", Model: "claude"}
@@ -387,8 +410,9 @@ func TestValidateResumeIdentityWorkspace(t *testing.T) {
 	}
 	setup := capture()
 	sealed, err := agent.ResolveIdentity(context.Background(), agent.Args{
-		RepoDir:    repoDir,
-		ReviewMode: session.ReviewModeWorkspace, WorkspaceSnapshot: setup.snapshot, SealedInput: setup.resolution,
+		ScopedGroups: true,
+		RepoDir:      repoDir,
+		ReviewMode:   session.ReviewModeWorkspace, WorkspaceSnapshot: setup.snapshot, SealedInput: setup.resolution,
 		Template: *cc.Template,
 	})
 	if err != nil {

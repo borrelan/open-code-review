@@ -400,3 +400,24 @@ func TestParseComments_NormalizePath(t *testing.T) {
 		}
 	}
 }
+
+func TestParseCommentsSingleAnchoredFinding(t *testing.T) {
+	single := map[string]any{"path": "queue.ts", "content": "Removes the wrong end", "existing_code": "return items.pop()", "suggestion_code": "return items.shift()", "category": "bug", "severity": "high"}
+	batch, _, _ := ParseCommentsWithPath(map[string]any{"comments": []any{single}}, "other")
+	got, rep, msg := ParseCommentsWithPath(single, "other")
+	if len(got) != 1 || len(batch) != 1 || got[0] != batch[0] || rep == nil || !strings.Contains(rep.Message(), "single") || msg != "" {
+		t.Fatal(got, rep, msg)
+	}
+	for key, value := range map[string]any{"comments": []any{}, "path": " ", "existing_code": false, "content": "", "unexpected": "other", "severity": nil} {
+		prior, had := single[key]
+		single[key] = value
+		if rows, r, e := ParseCommentsWithPath(single, "other"); len(rows) != 0 || r != nil || e == "" {
+			t.Errorf("accepted ambiguous %s", key)
+		}
+		if had {
+			single[key] = prior
+		} else {
+			delete(single, key)
+		}
+	}
+}

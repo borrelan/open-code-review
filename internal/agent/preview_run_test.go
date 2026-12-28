@@ -291,6 +291,8 @@ func TestPreviewMatchesRunSelectedCoverage(t *testing.T) {
 	}
 	write("main.go", "package main\n")
 	write("notes.md", "# notes\n")
+	write("route.spec.ts", "it(\"checks\", () => {})\n")
+	write("notes.txt", "notes\n")
 	write("huge.go", strings.Repeat("token ", 2000))
 	if err := os.Remove(filepath.Join(dir, "gone.go")); err != nil {
 		t.Fatalf("remove gone.go: %v", err)
@@ -327,15 +329,16 @@ func TestPreviewMatchesRunSelectedCoverage(t *testing.T) {
 			previewed = append(previewed, e.Path)
 		}
 	}
-	if !slices.Equal(previewed, []string{"main.go"}) {
-		t.Fatalf("preview will_review = %v, want [main.go]; entries = %+v", previewed, preview.Entries)
+	slices.Sort(previewed)
+	if !slices.Equal(previewed, []string{"main.go", "notes.md", "route.spec.ts"}) {
+		t.Fatalf("preview will_review = %v, want source, Markdown and test; entries = %+v", previewed, preview.Entries)
 	}
 	// Pin the fixture itself: the comparison below is only meaningful while each
 	// exclusion path is actually represented.
 	for path, want := range map[string]ExcludeReason{
-		"notes.md": ExcludeExtension,
-		"gone.go":  ExcludeDeleted,
-		"huge.go":  ExcludeTooLarge,
+		"notes.txt": ExcludeExtension,
+		"gone.go":   ExcludeDeleted,
+		"huge.go":   ExcludeTooLarge,
 	} {
 		if got := byPath[path].ExcludeReason; got != want {
 			t.Fatalf("%s exclude_reason = %q, want %q", path, got, want)
@@ -355,7 +358,6 @@ func TestPreviewMatchesRunSelectedCoverage(t *testing.T) {
 		selected = append(selected, item.Path)
 	}
 
-	slices.Sort(previewed)
 	slices.Sort(selected)
 	if !slices.Equal(previewed, selected) {
 		t.Errorf("preview will_review = %v but the run selected %v", previewed, selected)
@@ -368,7 +370,7 @@ func TestPreviewMatchesRunSelectedCoverage(t *testing.T) {
 		excluded[item.Path] = item.ExcludeReason
 	}
 	if len(excluded) != 3 {
-		t.Errorf("run excluded = %v, want notes.md, gone.go and huge.go", excluded)
+		t.Errorf("run excluded = %v, want notes.txt, gone.go and huge.go", excluded)
 	}
 	for path, got := range excluded {
 		if want := byPath[path].ExcludeReason; got != want {

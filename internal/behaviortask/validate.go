@@ -41,7 +41,19 @@ func (runner *Runner) validateAnalysis(analysis Analysis) error {
 	for _, id := range citedObservations(analysis.Markdown) {
 		observation, exists := runner.store.get(id)
 		if !exists || observation.ErrorClass != "" {
-			return fmt.Errorf("cited observation %q is missing or failed", id)
+			var markers []string
+			for _, item := range runner.store.items {
+				if item.ErrorClass == "" {
+					markers = append(markers, "[["+item.ID+"]]")
+				}
+				if len(markers) == 32 {
+					break
+				}
+			}
+			if len(markers) == 0 {
+				return fmt.Errorf("cited observation %q is missing or failed; no successful observations are available", id)
+			}
+			return fmt.Errorf("cited observation %q is missing or failed. Correct every citation before resubmitting. Copy exact markers including leading zeros only where the observation supports the claim. Successful examples from this comparison: %s", id, strings.Join(markers, " "))
 		}
 	}
 	return nil
