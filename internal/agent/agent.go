@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"path"
 	"runtime/debug"
 	"slices"
@@ -960,8 +961,53 @@ func (a *Agent) recordContextFailure(err error) {
 	}
 }
 
+// A managed revision is a fresh review, never an exception to --resume's
+// exact input contract. The bridge narrows candidates by ancestry, policy,
+// analyzer evidence and impact. Only settled clean items can cross heads.
+func (a *Agent) revisionParent() *session.ResumeState {
+	id := os.Getenv("OCR_REVISION_SESSION")
+	old := os.Getenv("OCR_REVISION_HEAD")
+	if !a.args.Quick || !a.args.ScopedGroups || a.reviewMode() != session.ReviewModeRange ||
+		len(old) != 40 || old == a.inputResolution.ResolvedHead || a.repoRemoteIdentity == "" || session.ValidateSessionID(id) != nil {
+		return nil
+	}
+	raw, err := os.ReadFile(os.Getenv("OCR_REVISION_PATHS"))
+	var paths []string
+	if err != nil || len(raw) > 8<<20 || json.Unmarshal(raw, &paths) != nil || len(paths) == 0 {
+		return nil
+	}
+	prior, err := session.LoadResumeState(a.args.RepoDir, id)
+	if err != nil || !prior.Closed || prior.Manifest == nil {
+		return nil
+	}
+	m := prior.Manifest
+	if m.SchemaVersion != session.ManifestSchemaVersion || m.Operation != session.OperationReview || m.RunID != id ||
+		m.Input.Mode != session.InputModeRange || m.Input.ResolvedHead != old || m.Input.ResolvedBase != a.inputResolution.ResolvedBase ||
+		m.Repository.IdentitySHA256 != fmt.Sprintf("%x", sha256.Sum256([]byte(a.repoRemoteIdentity))) ||
+		m.Execution.Provider != a.args.Provider || m.Execution.Model != a.args.Model || m.Execution.RuntimeConfigSHA256 != a.runtimeConfigSHA256() ||
+		!(m.TerminalState == session.StatePartial && m.RunFailure == nil || m.TerminalState == session.StateFailed && m.RunFailure != nil && m.RunFailure.Classification == session.RunFailureCancelled) {
+		return nil
+	}
+	allowed := make(map[string]bool, len(paths))
+	for _, p := range paths {
+		allowed[p] = true
+	}
+	for fp, item := range prior.Items {
+		if !allowed[item.FilePath] || item.FilePath != item.NewPath || len(item.Comments) != 0 || len(item.Questions) != 0 {
+			delete(prior.Items, fp)
+		}
+	}
+	if len(prior.Items) == 0 {
+		return nil
+	}
+	return prior
+}
+
 func (a *Agent) applyResume(diffs []model.Diff) []model.Diff {
 	resume := a.args.Resume
+	if resume == nil {
+		resume = a.revisionParent()
+	}
 	if resume == nil {
 		return diffs
 	}
@@ -994,6 +1040,14 @@ func (a *Agent) applyResume(diffs []model.Diff) []model.Diff {
 		reused++
 	}
 
+	if a.args.Resume == nil {
+		if reused == 0 {
+			return toDispatch
+		}
+		if b := a.session.Manifest(); b != nil {
+			b.SetParentRunID(resume.SessionID)
+		}
+	}
 	rerun := countDispatchable(toDispatch)
 	a.resumeInfo = &ResumeInfo{
 		ResumedFrom:   resume.SessionID,

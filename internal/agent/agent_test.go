@@ -6,7 +6,9 @@ package agent
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -1427,5 +1429,77 @@ func TestResolveConflictingFindings(t *testing.T) {
 				t.Fatal("competing resolutions accepted")
 			}
 		})
+	}
+}
+
+func TestRevisionReuse(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("OCR_HOME", dir)
+	id := "11111111-1111-4111-8111-111111111111"
+	old, head, base := strings.Repeat("a", 40), strings.Repeat("b", 40), strings.Repeat("c", 40)
+	a := New(Args{RepoDir: dir, From: base, To: "pr", Quick: true, ScopedGroups: true, Model: "m", Provider: "p", CommentCollector: tool.NewCommentCollector()})
+	defer a.session.Finalize()
+	a.repoRemoteIdentity = "origin"
+	a.inputResolution.ResolvedBase = base
+	a.inputResolution.ResolvedHead = head
+	changes := []model.Diff{}
+	m := session.RunManifest{SchemaVersion: session.ManifestSchemaVersion, RunID: id, Operation: session.OperationReview, TerminalState: session.StatePartial,
+		Input:     session.ManifestInput{Mode: session.InputModeRange, ResolvedBase: base, ResolvedHead: old},
+		Execution: session.ManifestExecution{Provider: "p", Model: "m", RuntimeConfigSHA256: a.runtimeConfigSHA256()}}
+	m.Repository.IdentitySHA256 = fmt.Sprintf("%x", sha256.Sum256([]byte("origin")))
+	journal, _ := session.SessionFilePath(dir, id)
+	if err := os.MkdirAll(filepath.Dir(journal), 0700); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	for _, name := range []string{"clean", "related", "changed", "failed", "finding"} {
+		d := model.Diff{OldPath: name, NewPath: name, Diff: "+a"}
+		fp := reviewItemFingerprint(session.ReviewModeRange, d)
+		item := session.CoverageItem{Fingerprint: fp, Path: name, ItemID: fp}
+		m.Coverage.Selected = append(m.Coverage.Selected, item)
+		if name != "failed" {
+			m.Coverage.Completed = append(m.Coverage.Completed, item)
+		} else {
+			m.Coverage.Failed = append(m.Coverage.Failed, item)
+		}
+		row := map[string]any{"type": "review_item_done", "sessionId": id, "filePath": name, "oldPath": name, "newPath": name, "fingerprint": fp}
+		if name == "finding" {
+			row["comments"] = []model.LlmComment{{Path: name, Content: "recheck"}}
+		}
+		if err := enc.Encode(row); err != nil {
+			t.Fatal(err)
+		}
+		if name == "changed" {
+			d.Diff = "+b"
+		}
+		changes = append(changes, d)
+	}
+	if err := enc.Encode(map[string]any{"type": "session_end", "sessionId": id, "run_manifest": m}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(journal, buf.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "paths.json")
+	t.Setenv("OCR_REVISION_PATHS", file)
+	t.Setenv("OCR_REVISION_SESSION", id)
+	t.Setenv("OCR_REVISION_HEAD", old)
+	if err := os.WriteFile(file, []byte(`["clean","changed","failed","finding"]`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a.args.Model = "other"
+	if a.revisionParent() != nil {
+		t.Fatal("model drift")
+	}
+	a.args.Model = "m"
+	a.repoRemoteIdentity = "elsewhere"
+	if a.revisionParent() != nil {
+		t.Fatal("repository drift")
+	}
+	a.repoRemoteIdentity = "origin"
+	got := a.applyResume(changes)
+	if len(got) != 4 || got[0].NewPath != "related" || a.resumeInfo.ReusedFiles != 1 {
+		t.Fatalf("expected only clean reuse: %+v", got)
 	}
 }
